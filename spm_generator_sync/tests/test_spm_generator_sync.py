@@ -1902,6 +1902,35 @@ class GeneratorSyncTests(unittest.TestCase):
             ]
             self.assertEqual(len(leaf_meshes), 2)
 
+    def test_group_sync_preserves_baseref_placement_under_a_follower_only_branch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            master = folder / "master.spm"
+            target = folder / "target.spm"
+            write_spm(master, make_master())
+            root = ET.fromstring(make_target())
+            host = root.find("./Generators/Generator[GUID='target-knot']")
+            host.set("Type", "Branch")
+            host.find("Name").text = "Local reference host"
+            ref_link = root.find("./Links/Link[TargetGUID='target-ref']")
+            ref_link.find("SourceGUID").text = host.findtext("GUID")
+            ref = root.find("./Generators/Generator[GUID='target-ref']")
+            ref.find("Level").text = "4"
+            ref.find("./Properties/Property[Name='Settings:Base filter']/Value").text = "End 2"
+            write_spm(target, ET.tostring(root, encoding="unicode"))
+            mapping = {"Leaf 2": "Leaf", "BranchBig": "Branch", "BranchSmall": None, "End 2": "End"}
+            manifest = sync.set_master(sync.default_manifest(), master.name)
+            sync.assign_follower(manifest, master.name, target.name, mapping)
+            manifest_path = sync.save_manifest(folder, manifest)
+
+            before = {path: path.read_bytes() for path in (master, target, manifest_path)}
+            with self.assertRaisesRegex(sync.SyncError, "Local reference host.*target-ref"):
+                sync.apply_group_transaction(
+                    folder, master.name, [target.name], verify_speedtree=False,
+                )
+            self.assertEqual({path: path.read_bytes() for path in before}, before)
+            self.assertFalse((folder / "_spm_backups").exists())
+
     def test_group_sync_removes_follower_extra_without_master_or_sibling_effects(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

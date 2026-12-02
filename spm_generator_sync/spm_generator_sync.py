@@ -2282,6 +2282,17 @@ def remove_generator_subtree(
         )
         return 0
 
+    removed_guids = {guid, *document.descendants(guid)}
+    protected_refs = [
+        document.generator_guid(ref) for ref in document.base_refs()
+        if document.generator_guid(ref) in removed_guids
+    ]
+    if protected_refs:
+        raise SyncError(
+            f"{document.path.name}: 자식 전용 Generator '{document.generator_name(generator)}' "
+            f"({guid}) 아래에 로컬 BaseRef가 있어 배치를 유지한 채 삭제할 수 없습니다. "
+            f"BaseRef 연결을 확인하세요: {', '.join(protected_refs)}"
+        )
     details = _collect_subtree_details(
         document,
         guid,
@@ -2289,7 +2300,6 @@ def remove_generator_subtree(
         path_prefix,
         exclude_source_baseref=True,
     )
-    removed_guids = {guid, *document.descendants(guid)}
     removed_count = 0
     for item in list(document.generators_element.findall("Generator")):
         item_guid = document.generator_guid(item)
