@@ -20,10 +20,10 @@ from tkinter import filedialog, messagebox, ttk
 
 TOOL_DIR = Path(__file__).resolve().parent
 REPO_DIR = TOOL_DIR.parent
-sys.path.insert(0, str(REPO_DIR))
-# Keep the tool folder first: the GUI engine is the sibling
-# spm_generator_sync.py, not the repository package's limited public API.
 sys.path.insert(0, str(TOOL_DIR))
+# SK Batch lazily imports submodules of the public spm_generator_sync package.
+# Keep its parent ahead of the same-named sibling engine loaded below.
+sys.path.insert(0, str(REPO_DIR))
 
 from process_lifecycle import external_handoff_startfile
 
