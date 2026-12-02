@@ -14,7 +14,11 @@ SK_BATCH = Path(__file__).resolve().parents[1]
 if str(SK_BATCH) not in sys.path:
     sys.path.insert(0, str(SK_BATCH))
 
-from cluster_assembly_builder import _exact_native_attachment_influences  # noqa: E402
+from cluster_assembly_builder import (  # noqa: E402
+    ClusterAssemblyBuildError,
+    _exact_native_attachment_influences,
+    make_skeleton_snapshot,
+)
 from speedtree_native_receipt import (  # noqa: E402
     NativeReceiptError,
     _native_runtime_owner_key,
@@ -147,8 +151,11 @@ def _influence(bone_id, cluster_name="CapturedChild", **fields):
 
 
 class NativeSpeedTreeReceiptTests(unittest.TestCase):
-    def _write(self, root, *, schema_version=5, omit_instance_fields=(), **instance_fields):
-        spm = root / "tree.spm"
+    def _write(
+        self, root, *, stem="tree", child_bone_id=7, schema_version=5,
+        omit_instance_fields=(), **instance_fields,
+    ):
+        spm = root / f"{stem}.spm"
         spm.write_bytes(b"runtime source")
         stat = spm.stat()
         guid = base64.b64encode(bytes(range(16))).decode("ascii")
@@ -178,20 +185,20 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
             "geometry_count": 1,
             "geometries": [{"ordinal": 0, "vertex_count": 8}],
             "bones": [{
-                "id": 7,
+                "id": child_bone_id,
                 "parent_id": 0,
                 "start_native": [1.0, 2.0, 3.0],
                 "end_native": [4.0, 5.0, 6.0],
             }],
             "generated_instances": [{
                 "geometry_ordinal": 0,
-                "source_bone_id": 7,
+                "source_bone_id": child_bone_id,
                 "node_guid": guid,
                 "authored_position_native": [1.0, 2.0, 3.0],
                 "authored_tangent_native_unit": [0.0, 1.0, 0.0],
                 "vertex_ranges": [[2, 5]],
                 "authored_position_influences": [{
-                    "bone_id": 7,
+                    "bone_id": child_bone_id,
                     "mapping_node": "start",
                     "exported_cluster_name": "CapturedNode",
                     "native_root": False,
@@ -212,7 +219,7 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
         instance.update(instance_fields)
         for field in omit_instance_fields:
             del instance[field]
-        receipt = root / "tree.speedtree_native_receipt.json"
+        receipt = root / f"{stem}.speedtree_native_receipt.json"
         receipt.write_text(json.dumps(payload), encoding="utf-8")
         return spm, receipt
 
@@ -275,24 +282,16 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
             _influence(7, native_root=0), _influence(0, native_root=1),
             _influence(7, native_root=None), _influence(7, native_root="false"),
             _influence(False, native_root=True), _influence(0.25, native_root=True),
+            _influence(0.0, native_root=True), _influence("7", native_root=False),
+            _influence(99, native_root=False),
             _influence(7, "", native_root=False), _influence(0, ""),
+            _influence(7), _influence(0),
         ]
         for schema in (2, 3, 5):
             for influence in invalid:
                 with self.subTest(schema=schema, influence=influence):
                     with self.assertRaises(NativeReceiptError):
                         self._load_case(schema_version=schema, authored_position_influences=[influence])
-
-    def test_named_influences_remain_readable_without_native_root(self):
-        for schema in (2, 3, 5):
-            for bone_id in (0, 7):
-                with self.subTest(schema=schema, bone_id=bone_id):
-                    influences = [_influence(bone_id)]
-                    loaded = self._load_case(
-                        schema_version=schema, authored_position_influences=influences,
-                    )
-                    actual = loaded["generated_instances"][0]["authored_position_influences"]
-                    self.assertEqual(actual, influences)
 
     def test_guidless_instance_validates_supplied_root_designations(self):
         field = "authored_position_influences"
@@ -317,11 +316,8 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
         mesh = SimpleNamespace(data=SimpleNamespace(vertices=range(8), attributes={}))
         cases = [
             (0, _influence(7, native_root=False), "CapturedChild"),
-            (0, _influence("7", native_root=False), "CapturedChild"),
             (7, _influence(0, "", native_root=True), "Root"),
-            (7, _influence(0.0, "", native_root=True), "Root"),
-            (7, _influence(0, native_root=True), "Root"),
-            (7, _influence(0), "CapturedChild"),
+            (7, _influence(0, "Root", native_root=True), "Root"),
         ]
         for source_id, influence, expected_bone in cases:
             with self.subTest(source_id=source_id, influence=influence):
@@ -332,6 +328,64 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
                     mesh, {"vertices": [2]}, 2, receipt, skeleton, "test attachment",
                 )
                 self.assertEqual(weights, [{"bone": expected_bone, "weight": 1.0}])
+
+    def test_attachment_weights_survive_renaming_and_native_id_renumbering(self):
+        rng = random.Random(20261202)
+        variants = [
+            ("SK_Elm", "Root", "Branch", 7),
+            ("SK_Weeping_Willow", "Armature", "Root", 1),
+            ("SK_자작나무", "골격.001", "가지_끝", 901),
+        ]
+        for child_id in rng.sample(range(1000, 1000000), 8):
+            stem, root, child = [f"n{rng.getrandbits(64):016x}" for _ in range(3)]
+            variants.append((stem, root, child, child_id))
+
+        mesh = SimpleNamespace(data=SimpleNamespace(vertices=range(8), attributes={}))
+        for stem, root, child, child_id in variants:
+            with self.subTest(stem=stem, root=root, child=child, child_id=child_id):
+                skeleton = make_skeleton_snapshot([
+                    {"index": 0, "name": root, "parent_index": -1},
+                    {"index": 1, "name": child, "parent_index": 0, "parent_name": root},
+                ])
+                influences = [
+                    _influence(0, "", native_root=True, weight=0.375),
+                    _influence(child_id, child, native_root=False, weight=0.625),
+                ]
+                options = dict(
+                    stem=stem, child_bone_id=child_id, authored_position_influences=influences,
+                )
+                receipt = self._load_case(**options)
+                actual, _ = _exact_native_attachment_influences(
+                    mesh, {"vertices": [2]}, 2, receipt, skeleton, "fixture attachment",
+                )
+                index = {row["name"]: row["index"] for row in skeleton["bones"]}
+                self.assertEqual(
+                    [(index[row["bone"]], row["weight"]) for row in actual],
+                    [(0, 0.375), (1, 0.625)],
+                )
+
+                for row in influences:
+                    row["native_root"] = not row["native_root"]
+                    with self.assertRaisesRegex(NativeReceiptError, "native_root"):
+                        self._load_case(**options)
+                    row["native_root"] = not row["native_root"]
+
+                for row, conflicting_name in zip(influences, (child, root)):
+                    original_name = row["exported_cluster_name"]
+                    row["exported_cluster_name"] = conflicting_name
+                    receipt = self._load_case(**options)
+                    with self.assertRaisesRegex(ClusterAssemblyBuildError, "index-zero root"):
+                        _exact_native_attachment_influences(
+                            mesh, {"vertices": [2]}, 2, receipt, skeleton, "fixture attachment",
+                        )
+                    row["exported_cluster_name"] = original_name
+
+                influences[1]["exported_cluster_name"] = child + ".001"
+                receipt = self._load_case(**options)
+                with self.assertRaisesRegex(ClusterAssemblyBuildError, "absent from the exact FBX skeleton"):
+                    _exact_native_attachment_influences(
+                        mesh, {"vertices": [2]}, 2, receipt, skeleton, "fixture attachment",
+                    )
 
     def test_rejects_missing_nonzero_bone_parent(self):
         with tempfile.TemporaryDirectory() as temporary:
