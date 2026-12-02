@@ -3165,47 +3165,24 @@ class App:
         )
 
     def _load_connected_retry_anchor(self, anchor):
-        """Reload one report only through its still-retained queue receipt."""
+        """Recheck the selected board's latest report once the job owns the FIFO."""
 
-        runtime = getattr(self, "shared_queue_runtime", None)
-        queue_backend = getattr(runtime, "queue", None)
-        if queue_backend is None:
+        latest = self._latest_connected_retry_report(anchor["board_root"])
+        if latest is None or latest[1] != anchor:
             raise RetryPlanInvalid([
-                "shared queue history is unavailable for retry provenance"
+                "source queue receipt was superseded, changed "
+                "or is no longer retained"
             ])
-        snapshot = queue_backend.snapshot()
-        job = next(
-            (
-                candidate
-                for candidate in snapshot.get("jobs") or ()
-                if str(candidate.get("id")) == str(anchor["queue_job_id"])
-            ),
-            None,
-        )
-        if job is None:
-            raise RetryPlanInvalid([
-                "source queue receipt is no longer retained"
-            ])
-        payload, identity = load_exact_report(
-            anchor["report"]["path"],
-            anchor["report"],
-        )
-        current_anchor = validate_queue_anchored_report(
-            job,
-            payload,
-            identity,
-        )
-        if current_anchor != anchor:
-            raise RetryPlanInvalid(["source queue anchor changed"])
-        return payload, current_anchor
+        return latest
 
-    def _latest_connected_retry_report(self):
-        """Return the newest queue-anchored v2 report with failed units."""
+    def _latest_connected_retry_report(self, board_root=None):
+        """Offer failed units only from the board's most recent connected run."""
 
         runtime = getattr(self, "shared_queue_runtime", None)
         queue_backend = getattr(runtime, "queue", None)
         if queue_backend is None:
             return None
+        root_path = Path(board_root).absolute() if board_root is not None else None
         snapshot = queue_backend.snapshot()
         candidates = sorted(
             snapshot.get("jobs") or (),
@@ -3217,14 +3194,27 @@ class App:
         )
         for job in candidates:
             result = job.get("result") or {}
+            if (
+                result.get("tool") != "spm_generator_sync"
+                or not result.get("run_id")
+            ):
+                continue
+            if root_path and Path(result.get("board_root") or ".").absolute() != root_path:
+                continue
             identity = result.get("report")
             if not isinstance(identity, dict) or not identity.get("path"):
-                continue
+                return None
             try:
                 payload, exact_identity = load_exact_report(
                     identity["path"],
                     identity,
                 )
+                if (payload.get("queue_identity") or {}).get("mode") != "shared":
+                    continue
+                # A newer completed, interrupted or stale run retires the
+                # older failures, even when an idempotent retry changed no files.
+                if payload.get("status") not in {"partial", "failed"}:
+                    return None
                 anchor = validate_queue_anchored_report(
                     job,
                     payload,
@@ -3233,23 +3223,23 @@ class App:
                 if (
                     int(payload.get("schema_version") or 0)
                     >= CONNECTED_REPORT_SCHEMA_VERSION
-                    and str(payload.get("status") or "").casefold()
-                    in {"partial", "failed"}
                     and selected_failed_units(payload)
                 ):
                     return payload, anchor
             except (OSError, RetryPlanInvalid):
-                continue
+                return None
+            return None
         return None
 
     def retry_failed_connected_units(self):
         """Revalidate immutable evidence and enqueue only its failed units."""
 
-        latest = self._latest_connected_retry_report()
+        board_root = self.root_var.get().strip()
+        latest = self._latest_connected_retry_report(board_root)
         if latest is None:
             messagebox.showinfo(
                 "연결 실패 재시도",
-                "재시도 가능한 v2 부분 완료 보고서가 없습니다.",
+                "현재 보드의 마지막 연결 실행에 재시도할 실패 단위가 없습니다.",
                 parent=self.root,
             )
             return
@@ -3280,7 +3270,6 @@ class App:
 
         job_config = dict(self.config)
         verify = bool(self.verify_var.get())
-        board_root = self.root_var.get().strip()
 
         def apply(report):
             report("재시도 원본 보고서 무결성 확인 중", 1)
