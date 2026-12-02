@@ -1,7 +1,9 @@
 import io
 import json
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -17,6 +19,59 @@ from sk_batch.code_compile_gate import production_source_manifest  # noqa: E402
 
 
 class PCGTextureAuditProductionRevisionTests(unittest.TestCase):
+    def test_all_import_routes_share_one_audit_and_one_startup_manifest(self):
+        script = textwrap.dedent("""
+            import contextlib
+            import importlib
+            import io
+            import runpy
+            import sys
+            from unittest.mock import patch
+
+            from sk_batch import code_compile_gate
+
+            route, script, directory = sys.argv[1:]
+            sys.path.insert(0, directory)
+            with patch.object(code_compile_gate, "production_source_manifest") as manifest:
+                if route == "script":
+                    sys.argv = [script, "--help"]
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        try:
+                            runpy.run_path(script, run_name="__main__")
+                        except SystemExit as exc:
+                            assert exc.code == 0
+                else:
+                    importlib.import_module(route)
+
+                import pcg_texture_audit as standalone
+                import pcg_st9_texture_batch.pcg_texture_audit as packaged
+                from pcg_st9_texture_batch import pcg_texture_audit as from_package
+                from pcg_st9_texture_batch.pcg_cluster_bark_normalization import active_material_ids
+                import blend_source_index
+                from pcg_st9_texture_batch import blend_source_index as packaged_index
+
+                assert standalone is packaged is from_package
+                assert active_material_ids is standalone.active_material_ids
+                assert standalone.lookup_blend_source_images is blend_source_index.lookup_blend_source_images
+                assert blend_source_index is packaged_index
+                manifest.assert_called_once()
+            """)
+        for route in (
+            "pcg_texture_audit",
+            "pcg_st9_texture_batch.pcg_texture_audit",
+            "script",
+        ):
+            with self.subTest(route=route):
+                completed = subprocess.run(
+                    [sys.executable, "-B", "-c", script, route,
+                     str(PACKAGE_DIR / "pcg_texture_audit.py"), str(PACKAGE_DIR)],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def _run_main(self, *arguments):
         with mock.patch.object(
             sys,

@@ -28,17 +28,6 @@ BATCH_TOOLS_DIR = Path(__file__).resolve().parent.parent
 if str(BATCH_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(BATCH_TOOLS_DIR))
 
-# The production worker is launched by file path.  Without these aliases,
-# downstream contract modules importing ``pcg_texture_audit`` create a second
-# module instance beside ``__main__``.  Its report-local digest/receipt caches
-# and persistent-dirty state then never reach this worker's final cache save,
-# so every exact Cluster target repeats the same expensive validation.
-if __name__ == "__main__":
-    sys.modules.setdefault("pcg_texture_audit", sys.modules[__name__])
-    sys.modules.setdefault(
-        "pcg_st9_texture_batch.pcg_texture_audit",
-        sys.modules[__name__],
-    )
 from atlas_manifest_resolver import (
     AtlasManifestResolutionError,
     atlas_manifest_mirror_repair_plan,
@@ -9688,6 +9677,17 @@ def main():
     if final_status == "failed":
         raise SystemExit(2)
 
+
+# The standalone tools import by filename, while the integrated GUI and its
+# Cluster helpers also import by package. Both must share the same report
+# context, persistent cache and source manifest. Publish only after a
+# successful initialization so a failed import can be retried.
+if __name__ in {
+    "pcg_texture_audit", "pcg_st9_texture_batch.pcg_texture_audit", "__main__",
+}:
+    from pcg_st9_texture_batch._audit_imports import publish_audit_module
+
+    publish_audit_module("pcg_texture_audit", __name__)
 
 if __name__ == "__main__":
     main()
