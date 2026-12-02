@@ -1672,8 +1672,11 @@ def standardize_base_colors(
     processed: set[str] = set()
     for base in document.base_nodes():
         name = document.generator_name(base)
-        category = categories.get(name) or categories.get(canonical_base_name(name))
-        category = category or classify_base_name(name)
+        # Master promotion supplies all Bases. Follower Sync supplies only
+        # the managed Bases, leaving independent palettes under local control.
+        if name not in categories:
+            continue
+        category = categories[name] or classify_base_name(name)
         if category not in CATEGORY_COLORS:
             warnings.append(f"색 분류가 없는 Base: {name}")
             continue

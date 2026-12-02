@@ -1875,6 +1875,11 @@ class GeneratorSyncTests(unittest.TestCase):
             leaf_ref = patched.by_guid["target-ref"]
             independent_base = patched.by_guid["target-branch-small"]
             independent_child = patched.by_guid["target-branch-child-2"]
+            for generator in (independent_base, independent_child):
+                original = target_root.find(
+                    f"./Generators/Generator[GUID='{patched.generator_guid(generator)}']"
+                )
+                self.assertEqual(ET.tostring(generator), ET.tostring(original))
             self.assertEqual(patched.generator_name(leaf_base), "Leaf 2")
             self.assertEqual(patched.base_ref_filter(leaf_ref), "Leaf 2")
             self.assertEqual(patched.parent["target-ref"], "target-leaf-base")
