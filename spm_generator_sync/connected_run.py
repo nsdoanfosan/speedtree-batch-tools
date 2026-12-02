@@ -15,10 +15,19 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+
+# The standalone Sync tool also imports this module directly from its folder.
+if not __package__:
+    _repo_path = str(Path(__file__).resolve().parents[1])
+    if _repo_path not in sys.path:
+        sys.path.append(_repo_path)
+
+from sk_batch.code_compile_gate import CompileGateError, iter_production_sources  # noqa: E402
 
 
 CONNECTED_REPORT_SCHEMA_VERSION = 2
@@ -525,39 +534,37 @@ def production_code_identity() -> dict:
     """Seal the repository-owned Python code that can affect a mutation."""
 
     repo = Path(__file__).resolve().parent.parent
-    excluded = {".git", "__pycache__", "reports", "tests"}
 
     def source_snapshot():
         sources = sorted(
-            (
-                path for path in repo.rglob("*")
-                if path.suffix.casefold() in {".py", ".pyw"}
-                and not any(
-                    part.casefold() in excluded for part in path.parts
-                )
+            iter_production_sources(
+                repo,
+                excluded_directory_names=("reports", "tests"),
+                excluded_directory_prefixes=(("sk_batch", "cache"),),
             ),
             key=lambda path: path.relative_to(repo).as_posix().casefold(),
         )
+        if not sources:
+            raise CompileGateError(f"No Python sources found under {repo}")
         inventory = []
         for path in sources:
             path_stat = path.lstat()
+            symlink = stat.S_ISLNK(path_stat.st_mode)
             inventory.append({
                 "path": path.relative_to(repo).as_posix(),
                 "size": int(path_stat.st_size),
                 "mtime_ns": int(path_stat.st_mtime_ns),
-                "symlink": path.is_symlink(),
+                "symlink": symlink,
                 "reparse_point": bool(
                     getattr(path_stat, "st_file_attributes", 0) & 0x400
                 ),
-                "symlink_target": (
-                    os.readlink(path) if path.is_symlink() else None
-                ),
+                "symlink_target": os.readlink(path) if symlink else None,
             })
         return sources, inventory
 
     try:
         sources, inventory_before = source_snapshot()
-    except OSError as exc:
+    except (OSError, CompileGateError) as exc:
         return {
             "algorithm": "sha256",
             "root": str(repo),
@@ -582,13 +589,15 @@ def production_code_identity() -> dict:
             "reparse_point": identity.get("reparse_point", False),
             "symlink_target": identity.get("symlink_target"),
         }
-        if identity.get("error_type"):
-            entry["error_type"] = identity["error_type"]
+        if identity.get("error_type") or not entry["sha256"]:
+            entry["error_type"] = (
+                identity.get("error_type") or "ProductionSourceUnavailable"
+            )
             errors.append(copy.deepcopy(entry))
         manifest.append(entry)
     try:
         _sources_after, inventory_after = source_snapshot()
-    except OSError as exc:
+    except (OSError, CompileGateError) as exc:
         inventory_after = None
         errors.append({
             "error_type": type(exc).__name__,
@@ -1193,6 +1202,14 @@ def execute_with_bounded_publish_retry(
 ) -> dict:
     """Run once, retrying only exact-identity, exactly-owned JSON publishes."""
 
+    def has_stable_digest(identity: Mapping[str, Any]) -> bool:
+        digest = identity.get("digest")
+        return (
+            identity.get("stable") is True
+            and isinstance(digest, str)
+            and bool(digest)
+        )
+
     baseline = (
         copy.deepcopy(dict(expected_identity))
         if expected_identity is not None
@@ -1201,7 +1218,7 @@ def execute_with_bounded_publish_retry(
     attempts = []
     maximum_attempts = 1 + len(tuple(delays))
     emit = on_attempt_event or (lambda _event: None)
-    if baseline is not None and baseline.get("stable") is False:
+    if baseline is not None and not has_stable_digest(baseline):
         reason = (
             "[connected_retry_dependency_unstable] dependency content "
             "identity could not be read atomically"
@@ -1241,7 +1258,7 @@ def execute_with_bounded_publish_retry(
         current_before_attempt = copy.deepcopy(dict(capture_identity()))
         if baseline is None:
             baseline = current_before_attempt
-        if current_before_attempt.get("stable") is False:
+        if not has_stable_digest(current_before_attempt):
             reason = (
                 "[connected_retry_dependency_unstable] dependency content "
                 "identity could not be read atomically before attempt"
@@ -1353,7 +1370,7 @@ def execute_with_bounded_publish_retry(
                 }
             current = dict(capture_identity())
             if (
-                current.get("stable") is False
+                not has_stable_digest(current)
                 or current.get("digest") != baseline.get("digest")
             ):
                 drift_reason = (
