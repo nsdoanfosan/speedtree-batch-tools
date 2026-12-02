@@ -406,12 +406,14 @@ class FindDialog(tk.Toplevel):
         self.entry.bind("<Shift-Return>", lambda _event: self.find(-1))
         self.bind("<Escape>", lambda _event: self.close())
         self.protocol("WM_DELETE_WINDOW", self.close)
-        self.after_idle(self._show_centered)
+        self._show_after_id = self.after_idle(self._show_centered)
 
     def _show_centered(self):
+        self._show_after_id = None
         self.update_idletasks()
+        if self.owner.find_dialog is not self:
+            return
         parent = self.owner.root
-        parent.update_idletasks()
         width = self.winfo_reqwidth()
         height = self.winfo_reqheight()
         x = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
@@ -454,6 +456,9 @@ class FindDialog(tk.Toplevel):
         return "break"
 
     def close(self):
+        if self._show_after_id is not None:
+            self.after_cancel(self._show_after_id)
+            self._show_after_id = None
         self.owner.find_dialog = None
         self.destroy()
 
@@ -463,6 +468,8 @@ class IntegratedApp:
         self.root = root
         self.apps = {}
         self.load_states = ["pending"] * len(TOOLS)
+        self._load_after_ids = {}
+        self._closing = False
         self.status_var = tk.StringVar(value="통합 도구 준비 중...")
         self.find_dialog = None
         self._busy_indices = set()
@@ -575,7 +582,7 @@ class IntegratedApp:
         root.bind("<Delete>", self.delete_selected_files)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._schedule_load(0)
-        self.root.after(ACTIVITY_POLL_MS, self._poll_activity)
+        self._poll_after_id = self.root.after(ACTIVITY_POLL_MS, self._poll_activity)
 
     def current_app(self):
         selected = self.notebook.select()
@@ -584,6 +591,8 @@ class IntegratedApp:
         return self.apps.get(self.notebook.index(selected))
 
     def open_find(self, _event=None):
+        if self._closing:
+            return "break"
         if self.find_dialog is not None and self.find_dialog.winfo_exists():
             self.find_dialog.lift()
             self.find_dialog._focus_entry()
@@ -671,6 +680,8 @@ class IntegratedApp:
         ).place(relx=0.5, rely=0.45, anchor="center")
 
     def _on_tab_changed(self, _event=None):
+        if self._closing:
+            return
         selected = self.notebook.select()
         if selected:
             index = self.notebook.index(selected)
@@ -705,14 +716,15 @@ class IntegratedApp:
         return selected_perf
 
     def _schedule_load(self, index):
-        if self.load_states[index] != "pending":
+        if self._closing or self.load_states[index] != "pending":
             return
         self._record_tab_selection_perf(index)
         self.load_states[index] = "scheduled"
-        self.root.after_idle(lambda target=index: self._load_tool(target))
+        self._load_after_ids[index] = self.root.after_idle(lambda: self._load_tool(index))
 
     def _load_tool(self, index):
-        if self.load_states[index] not in {"pending", "scheduled"}:
+        self._load_after_ids.pop(index, None)
+        if self._closing or self.load_states[index] not in {"pending", "scheduled"}:
             return
         spec = TOOLS[index]
         self.load_states[index] = "loading"
@@ -724,9 +736,11 @@ class IntegratedApp:
             font=("Segoe UI", 11),
         ).place(relx=0.5, rely=0.45, anchor="center")
         self.status_var.set(f"{spec.label} 불러오는 중...")
-        self.root.update_idletasks()
-
         try:
+            self.root.update_idletasks()
+            if self._closing:
+                self.load_states[index] = "pending"
+                return
             module = load_tool_module(spec)
             if not hasattr(module, "App"):
                 raise AttributeError(f"{spec.script.name}에 App 클래스가 없습니다.")
@@ -738,10 +752,12 @@ class IntegratedApp:
             self._record_error(spec, exc)
             self._show_load_error(index, exc)
             self.status_var.set(f"{spec.label} 로드 실패 · 오류 로그를 확인하세요")
-            return
-
-        self.load_states[index] = "loaded"
-        self.status_var.set(f"{spec.label} 준비됨")
+        else:
+            self.load_states[index] = "loaded"
+            self.status_var.set(f"{spec.label} 준비됨")
+        finally:
+            if self._closing and "loading" not in self.load_states:
+                self._shutdown_loaded_tools()
 
     def _set_activity_colors(self, background, foreground):
         self.activity_frame.configure(background=background)
@@ -847,6 +863,7 @@ class IntegratedApp:
         self._last_activity_detail = ""
 
     def _poll_activity(self):
+        self._poll_after_id = None
         snapshots = []
         for index, app in self.apps.items():
             busy, detail = app_activity_snapshot(app)
@@ -858,7 +875,7 @@ class IntegratedApp:
         elif self._busy_indices:
             self._show_activity_complete(self._busy_indices)
         try:
-            self.root.after(ACTIVITY_POLL_MS, self._poll_activity)
+            self._poll_after_id = self.root.after(ACTIVITY_POLL_MS, self._poll_activity)
         except tk.TclError:
             pass
 
@@ -896,12 +913,16 @@ class IntegratedApp:
         record_error(spec.label, exc)
 
     def retry(self, index):
+        if self._closing or self.load_states[index] != "failed":
+            return
         sys.modules.pop(TOOLS[index].module_name, None)
         self.load_states[index] = "pending"
         self._show_placeholder(index)
         self._schedule_load(index)
 
     def select_tab(self, index):
+        if self._closing:
+            return "break"
         self.notebook.select(index)
         self._schedule_load(index)
         return "break"
@@ -936,22 +957,34 @@ class IntegratedApp:
             messagebox.showerror("개별 실행 실패", str(exc), parent=self.root)
 
     def close(self):
-        if getattr(self, "_closing", False):
+        if self._closing:
             return
         self._closing = True
+        for index, after_id in self._load_after_ids.items():
+            self.root.after_cancel(after_id)
+            self.load_states[index] = "pending"
+        self._load_after_ids.clear()
         if self.find_dialog is not None and self.find_dialog.winfo_exists():
-            self.find_dialog.destroy()
+            self.find_dialog.close()
         try:
             self.root.withdraw()
         except tk.TclError:
             pass
+        # A constructor can enter Tk's event loop. Capture the shutdown
+        # owners only after any in-flight constructor has returned its app.
+        if "loading" not in self.load_states:
+            self._shutdown_loaded_tools()
+
+    def _shutdown_loaded_tools(self):
         apps = list(self.apps.values())
         pending = set(range(len(apps)))
         finalized = False
+        failed = False
+        dispatching = True
 
         def finalize():
             nonlocal finalized
-            if finalized:
+            if finalized or failed:
                 return
             try:
                 receipt = shutdown_process_supervisor(
@@ -969,6 +1002,11 @@ class IntegratedApp:
                 shutdown_failed("process_supervisor", exc)
                 return
             finalized = True
+            for after_id in (self._poll_after_id, self._completion_after_id):
+                if after_id is not None:
+                    self.root.after_cancel(after_id)
+            self._poll_after_id = None
+            self._completion_after_id = None
             for app in apps:
                 persist = getattr(app, "persist_config", None)
                 if callable(persist):
@@ -979,13 +1017,15 @@ class IntegratedApp:
             self.root.destroy()
 
         def completed(index):
-            if index not in pending:
+            if failed or index not in pending:
                 return
             pending.remove(index)
-            if not pending:
+            if not dispatching and not pending:
                 finalize()
 
         def shutdown_failed(app, exc):
+            nonlocal failed
+            failed = True
             errors = getattr(self, "_close_errors", [])
             errors.append((app, exc))
             self._close_errors = errors
@@ -995,12 +1035,12 @@ class IntegratedApp:
                     "종료 정리 실패 · 작업/대기열 상태를 확인한 뒤 다시 닫으세요"
                 )
                 self.root.deiconify()
+                if "pending" in self.load_states:
+                    selected = self.notebook.select()
+                    if selected:
+                        self._schedule_load(self.notebook.index(selected))
             except (AttributeError, tk.TclError):
                 pass
-
-        if not apps:
-            finalize()
-            return
 
         for index, app in enumerate(apps):
             shutdown_queue = getattr(app, "shutdown_shared_queue", None)
@@ -1017,8 +1057,11 @@ class IntegratedApp:
                     shutdown_queue()
                 except Exception as exc:
                     shutdown_failed(app, exc)
-                    continue
+                    return
             completed(index)
+        dispatching = False
+        if not pending:
+            finalize()
 
 
 def main():
