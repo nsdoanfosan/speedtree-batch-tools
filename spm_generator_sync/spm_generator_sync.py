@@ -1584,6 +1584,16 @@ def base_role_color(category: str, base_name: str) -> tuple[float, float, float,
     return _scale_color(color, factor)
 
 
+def _ensure_generator_extra(generator: ET.Element) -> ET.Element:
+    extra = generator.find("Extra")
+    if extra is None:
+        extra = ET.Element("Extra")
+        properties = generator.find("Properties")
+        index = list(generator).index(properties) if properties is not None else len(generator)
+        generator.insert(index, extra)
+    return extra
+
+
 def set_icon_palette(
     generator: ET.Element,
     background: tuple[float, float, float, float] | None,
@@ -1591,12 +1601,7 @@ def set_icon_palette(
 ) -> bool:
     if background is None:
         return False
-    extra = generator.find("Extra")
-    if extra is None:
-        extra = ET.Element("Extra")
-        properties = generator.find("Properties")
-        index = list(generator).index(properties) if properties is not None else len(generator)
-        generator.insert(index, extra)
+    extra = _ensure_generator_extra(generator)
     expected = {
         "m_bSetBackgroundIconColor": "true",
         "m_vecBackgroundIconColor_r": _format_color(background[0]),
@@ -1640,15 +1645,7 @@ def _restore_icon_foreground(
 ) -> None:
     if not values:
         return
-    extra = generator.find("Extra")
-    if extra is None:
-        extra = ET.Element("Extra")
-        properties = generator.find("Properties")
-        index = (
-            list(generator).index(properties)
-            if properties is not None else len(generator)
-        )
-        generator.insert(index, extra)
+    extra = _ensure_generator_extra(generator)
     for tag, value in values.items():
         child = extra.find(tag)
         if child is None:
@@ -2391,7 +2388,7 @@ def sync_subtree(
                 parent_level = int(_child_text(target, "Level", "0"))
             except ValueError:
                 parent_level = 0
-            clone_subtree(
+            new_guid = clone_subtree(
                 source_document,
                 target_document,
                 source_child,
@@ -2402,6 +2399,13 @@ def sync_subtree(
                 salt,
                 result,
             )
+            if new_guid is not None and target_children:
+                # Matched siblings keep their local order values. A new
+                # sibling must still follow them when the saved SPM reopens.
+                last_order = target_document._sort_key(target_children[-1])[0]
+                if source_document._sort_key(source_child)[0] < last_order:
+                    extra = _ensure_generator_extra(target_document.by_guid[new_guid])
+                    _set_child_text(extra, "m_nOrderValue", str(last_order))
         for target_child in target_children[paired:]:
             remove_generator_subtree(
                 target_document,

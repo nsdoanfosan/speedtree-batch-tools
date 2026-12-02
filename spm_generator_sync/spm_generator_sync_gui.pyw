@@ -107,6 +107,18 @@ class SharedQueueEnqueueError(RuntimeError):
     """A runnable local mutation could not enter the global FIFO."""
 
 
+def _cancellable_read_progress(report):
+    """Honor cancellation between read-only units without interrupting a commit."""
+    check_cancel = getattr(report, "raise_if_cancelled", None)
+
+    def progress(stage, percent):
+        if check_cancel is not None:
+            check_cancel()
+        report(stage, percent)
+
+    return progress
+
+
 def find_default_xml_ini() -> str:
     sk_config = REPO_DIR / "sk_batch" / "sk_batch_config.json"
     if sk_config.is_file():
@@ -1031,6 +1043,7 @@ class App:
         generation = self.refresh_generation
 
         def scan(report):
+            report = _cancellable_read_progress(report)
             scan_report = report
             if not fast:
                 scan_report = lambda stage, percent: report(
@@ -1120,6 +1133,7 @@ class App:
         sk_only = bool(self.sk_only_var.get())
 
         def scan(report):
+            report = _cancellable_read_progress(report)
             return engine.scan_exact_folders(
                 targets,
                 sk_only=sk_only,
@@ -2819,7 +2833,7 @@ class App:
             f"사전 제외: {len(skipped)}개\n\n"
             "순서: 마스터→자식 데이터 동기화 후 ON Cluster 결과를 재적용합니다.\n"
             "독립·미지정·OFF·PARTIAL 관계는 변경하지 않습니다. "
-            "개별 실패는 보고서에 기록하고 나머지 연결은 계속 처리합니다."
+            "한 단위가 실패하면 보고서를 저장하고 다음 연결을 시작하기 전에 멈춥니다."
         )
         if verify and groups:
             message += "\nGenerator Sync 대상은 SpeedTree 10.1 사전검사를 수행합니다."
@@ -3373,17 +3387,8 @@ class App:
                 )
                 return payload
 
-            for unit in plan["units"]:
-                update_unit_result(
-                    payload["unit_results"],
-                    unit["unit_id"],
-                    outcome="pending_retry",
-                )
-            payload["failures"] = [
-                copy.deepcopy(entry["failure"])
-                for entry in payload["unit_results"]
-                if entry.get("outcome") == "failed" and entry.get("failure")
-            ]
+            # Keep each source failure and its retry eligibility until that
+            # unit actually starts. An earlier failure stops the pipeline.
             payload["status"] = "retrying"
             payload["summary"] = summarize_unit_results(
                 payload["unit_results"]
@@ -3443,6 +3448,10 @@ class App:
                             ),
                         },
                     )
+                    payload["failures"] = [
+                        failure for failure in payload["failures"]
+                        if failure.get("unit_id") != unit["unit_id"]
+                    ]
                     payload["status"] = "retrying"
                     payload["summary"] = summarize_unit_results(
                         payload["unit_results"]
@@ -3791,7 +3800,8 @@ class App:
         self._ensure_job_queue_state()
         self._deferred_job_info_flush_scheduled = False
         if (
-            self.active_job is not None
+            self.closing
+            or self.active_job is not None
             or self.pending_jobs
             or not self.deferred_job_infos
         ):
@@ -4050,6 +4060,7 @@ class App:
                             exception_payload = {"status": "cancelled"}
                         lease.finish(
                             success=False,
+                            terminal_status="cancelled" if cancelled else "failed",
                             result=shared_queue_result(
                                 exception_payload,
                                 job["id"],
@@ -4122,6 +4133,9 @@ class App:
 
     def _poll_job(self):
         self._ensure_job_queue_state()
+        if self.closing:
+            # The shutdown poll owns the terminal result once the window closes.
+            return
         completed = None
         processed = 0
         output_batch = []
@@ -4350,6 +4364,7 @@ class App:
             return
 
         def build(report):
+            report = _cancellable_read_progress(report)
             folder = followers[0]["folder"]
             master = followers[0]["master"]
             prepared = engine.build_group_sync_plans(
@@ -4527,7 +4542,7 @@ class App:
             if isinstance(active, dict) else None
         )
         if (
-            terminal_payload is not None
+            active is not None and active.get("worker_terminal_ok") is False
             and not isinstance(terminal_payload, engine.SyncCancelled)
             and not getattr(self, "_shutdown_failure_reported", False)
         ):
