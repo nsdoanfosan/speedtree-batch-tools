@@ -1025,6 +1025,13 @@ class App:
         self.persist_config()
         board_root = Path(self.root_var.get().strip())
         sk_only = bool(self.sk_only_var.get())
+        scope = (Path(os.path.abspath(board_root)), sk_only)
+        previous_scope = getattr(self, "board_scope", None)
+        self.board_scope = scope
+        if previous_scope is not None and previous_scope != scope and self.board:
+            self.board = []
+            self.item_meta.clear()
+            self.tree.delete(*self.tree.get_children())
         verify_physical = not fast
         cache_snapshot = {
             "documents": OrderedDict(
@@ -1119,18 +1126,20 @@ class App:
 
     def refresh_folders(self, folders, reveal=None):
         """Refresh only folders changed by the completed selected action."""
-        # Lightweight callers/tests that did not initialize the board still
-        # retain the legacy full-refresh fallback. A real App always has both
-        # fields and therefore uses the selected-folder path below.
-        if not hasattr(self, "sk_only_var") or not hasattr(self, "board"):
+        # Without an initial scan there is no board to update selectively.
+        if not hasattr(self, "board_scope"):
             return self.refresh(reveal=reveal)
+        board_root, sk_only = self.board_scope
+        generation = self.refresh_generation
         targets = sorted(
-            {Path(folder) for folder in folders},
+            {
+                Path(folder) for folder in folders
+                if engine.is_board_folder(board_root, Path(os.path.abspath(folder)))
+            },
             key=lambda path: str(path).casefold(),
         )
         if not targets:
             return None
-        sk_only = bool(self.sk_only_var.get())
 
         def scan(report):
             report = _cancellable_read_progress(report)
@@ -1142,6 +1151,8 @@ class App:
             )
 
         def done(rows):
+            if generation != self.refresh_generation:
+                return
             replacements = {
                 os.path.normcase(str(Path(row["folder"]).absolute())).casefold(): row
                 for row in rows
