@@ -3137,11 +3137,10 @@ class App:
     def _set_all(self, checked):
         if getattr(self, "_busy", False):
             return
-        self.checked_rows.set_all(checked)
         target_rows = getattr(self, "target_checked_rows", None)
         if target_rows is not None:
             target_rows.set_all(checked)
-        self._sync_folder_checks_from_targets()
+        self.checked_rows.set_all(checked)
         self._update_step3_button()
 
     def _redraw_checked_row(self, iid, entry):
@@ -3160,27 +3159,34 @@ class App:
         mark = CHECK_ON if entry["checked"] else CHECK_OFF
         self.tree.item(iid, text=f"{mark} {entry['display_name']}")
 
-    def _sync_target_checks_from_folders(self):
+    def _sync_target_checks_from_folders(self, folder_iid=None):
         for iid, entry in getattr(self, "target_items", {}).items():
+            if folder_iid is not None and entry["folder_iid"] != folder_iid:
+                continue
             parent = self.items.get(entry["folder_iid"])
             entry["checked"] = bool(parent and parent.get("checked"))
             self._redraw_target_checked_row(iid, entry)
         controller = getattr(self, "target_checked_rows", None)
         if controller is not None:
             controller.sync_after_reload()
-        for iid, entry in self.items.items():
-            self._redraw_checked_row(iid, entry)
+        if folder_iid is None:
+            for iid, entry in self.items.items():
+                self._redraw_checked_row(iid, entry)
+        else:
+            self._redraw_checked_row(folder_iid, self.items[folder_iid])
 
-    def _sync_folder_checks_from_targets(self):
+    def _sync_folder_checks_from_targets(self, folder_iid=None, *, clear_unrepresented=False):
         target_items = getattr(self, "target_items", {})
         if not target_items:
             return
         for iid, entry in self.items.items():
+            if folder_iid is not None and iid != folder_iid:
+                continue
             children = [
                 row for row in target_items.values()
                 if row.get("folder_iid") == iid
             ]
-            if children:
+            if children or clear_unrepresented:
                 entry["checked"] = any(row.get("checked") for row in children)
             self._redraw_checked_row(iid, entry)
         self.checked_rows.armed = False
@@ -3202,8 +3208,12 @@ class App:
             self.tree.selection_set(iid)
             self.tree.focus(iid)
             self.tree.focus_set()
+            exclusive = self.target_checked_rows.armed
             self.target_checked_rows.click(iid)
-            self._sync_folder_checks_from_targets()
+            self._sync_folder_checks_from_targets(
+                None if exclusive else self.target_items[iid]["folder_iid"],
+                clear_unrepresented=exclusive,
+            )
             self._update_step3_button()
             return "break"
         if iid not in self.items and iid in self.row_copy_paths:
@@ -3223,8 +3233,10 @@ class App:
                 self._sync_folder_checks_from_targets()
             self._update_step3_button()
             return "break"
-        self.checked_rows.click(iid)
-        self._sync_target_checks_from_folders()
+        exclusive = self.checked_rows.armed
+        if not self.checked_rows.click(iid):
+            return
+        self._sync_target_checks_from_folders(None if exclusive else iid)
         self._update_step3_button()
 
     def copy_selected_paths(self, _event=None):
@@ -4790,6 +4802,7 @@ class App:
             for entry in getattr(self, "target_items", {}).values()
             if entry.get("selection_key")
         }
+        folders_with_targets = {key[0] for key in old_target_checked}
         for iid in self.tree.get_children():
             self.tree.delete(iid)
         self.items.clear()
@@ -4812,8 +4825,11 @@ class App:
             # Selecting every new row turned one-folder Sync into fleet work.
             folder_default = old_checked.get(
                 iid,
-                not getattr(self, "_display_only_snapshot", False),
+                not old_checked and not getattr(self, "_display_only_snapshot", False),
             )
+            # A checked folder can represent just one checked SPM. Widening
+            # the filter must not give a new row its sibling's selection.
+            new_target_default = folder_default and str(iid).casefold() not in folders_with_targets
             target_rows = []
             for target_index, target in enumerate(spm_display_rows(item)):
                 selection_key = (
@@ -4824,8 +4840,7 @@ class App:
                     **target,
                     "iid": f"{iid}::target::{target_index}",
                     "selection_key": selection_key,
-                    "checked": old_target_checked.get(
-                        selection_key, folder_default),
+                    "checked": old_target_checked.get(selection_key, new_target_default),
                 })
             checked = (
                 any(row["checked"] for row in target_rows)
@@ -5043,6 +5058,8 @@ class App:
                     }
         self.checked_rows.sync_after_reload()
         self.target_checked_rows.sync_after_reload()
+        if self.target_items and not self.target_checked_rows.armed:
+            self.checked_rows.armed = False
         self._update_step3_button()
 
     def _annotate_unreal_sync(self, item):
