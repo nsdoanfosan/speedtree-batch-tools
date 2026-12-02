@@ -17,10 +17,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from cluster_spm_pair_contract import (
-    inspect_cluster_spm_pair,
-    resolve_cluster_spm_pair,
-)
+from cluster_spm_pair_contract import resolve_cluster_spm_pair
 from speedtree_legacy_cluster_contract import (
     HANDOFF_STAT_MISMATCH_REASON,
     SNAPSHOT_SCAN_FAILED_REASON,
@@ -695,7 +692,7 @@ def _cluster_usage(plan, projections, original_refs_by_target):
 def _connection_rows(plan, usage):
     rows = []
     for source in plan["clusters"]:
-        pair = inspect_cluster_spm_pair(source)
+        pair = resolve_cluster_spm_pair(source)
         canonical = Path(pair["canonical_spm"])
         mirror = Path(pair["mirror_spm"])
         connection = (

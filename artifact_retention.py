@@ -17,6 +17,7 @@ import stat
 import time
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -103,6 +104,8 @@ DEFAULT_MAX_AGE_SECONDS = 3 * 24 * 60 * 60
 # recheck.  Large/OneDrive assets use immutable stat identity to avoid costly
 # cache hydration and multi-gigabyte startup reads.
 MAX_HASH_BYTES = 1024**2
+_AGE_PREPARE_WORKERS = 4
+_AGE_PREPARE_BATCH_SIZE = 4 * _AGE_PREPARE_WORKERS
 RETENTION_LOCK_TIMEOUT_SECONDS = 120.0
 RESERVATION_MAX_AGE_SECONDS = 24 * 60 * 60
 
@@ -1510,6 +1513,29 @@ def _prepare_bundle_for_deletion(bundle, basis):
     return True
 
 
+def _prepare_expired_bundles(scope, expired):
+    def prepare_bytes(bundle):
+        if _prepare_bundle_for_deletion(bundle, "older_than_max_age"):
+            return bundle["bytes"]
+        return 0
+
+    if (
+        scope not in (LOG_SCOPE, PROCESS_RECEIPT_SCOPE)
+        or len(expired) < _AGE_PREPARE_BATCH_SIZE
+        or _AGE_PREPARE_WORKERS == 1
+    ):
+        return sum(map(prepare_bytes, expired))
+
+    # Each bundle owns its members. Bound outstanding file reads on interruption,
+    # and join all workers before the capacity pass can revisit an unstable bundle.
+    prepared_bytes = 0
+    with ThreadPoolExecutor(max_workers=_AGE_PREPARE_WORKERS) as pool:
+        for start in range(0, len(expired), _AGE_PREPARE_BATCH_SIZE):
+            batch = expired[start : start + _AGE_PREPARE_BATCH_SIZE]
+            prepared_bytes += sum(pool.map(prepare_bytes, batch))
+    return prepared_bytes
+
+
 def plan_retention(
     root,
     *,
@@ -1753,12 +1779,13 @@ def plan_retention(
         ),
         key=lambda item: (item["effective_time_ns"], item["bundle_id"]),
     )
+    expired = []
     for bundle in eligible:
         age_seconds = now - (bundle["effective_time_ns"] / 1_000_000_000)
         if age_seconds <= policy.max_age_seconds:
             continue
-        if _prepare_bundle_for_deletion(bundle, "older_than_max_age"):
-            projected_bytes -= bundle["bytes"]
+        expired.append(bundle)
+    projected_bytes -= _prepare_expired_bundles(scope, expired)
 
     for bundle in eligible:
         if not enforce_capacity:

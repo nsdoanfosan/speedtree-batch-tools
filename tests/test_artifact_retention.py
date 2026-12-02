@@ -42,9 +42,14 @@ class ArtifactRetentionTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def _log_scope(self, root):
-        with mock.patch.object(retention, "REPOSITORY_LOG_ROOT", Path(root)), mock.patch.dict(
+        local = Path(root).parent / "LocalAppData"
+        with mock.patch.multiple(
+            retention,
+            REPOSITORY_LOG_ROOT=Path(root),
+            REPOSITORY_UNREAL_WAIT_REFERENCES=Path(root).parent / "unreal_wait_references.json",
+        ), mock.patch.dict(
             os.environ,
-            {"LOCALAPPDATA": str(Path(root).parent / "LocalAppData")},
+            {"LOCALAPPDATA": str(local), "XDG_STATE_HOME": str(local)},
             clear=False,
         ):
             yield
@@ -186,6 +191,111 @@ class ArtifactRetentionTests(unittest.TestCase):
                 rows[within.resolve()]["retention_basis"],
                 "over_max_bytes_oldest_eligible",
             )
+
+    def test_parallel_age_plan_matches_serial_when_hashes_finish_out_of_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "logs"
+            expired = [
+                self._write(root / f"expired_{i:02}.log", age_seconds=600 + (40 - i))
+                for i in range(40)
+            ]
+            first, unreadable, protected = expired[0], expired[13], expired[24]
+            cloud = self._write(root / "cloud.log", b"offline", age_seconds=600)
+            older = self._write(root / "older.log", age_seconds=100)
+            newer = self._write(root / "newer.log", age_seconds=50)
+            now = time.time()
+            policy = RetentionPolicy(0, 300, 31)
+            real_hash = retention._sha256_with_identity
+            later_finished = threading.Event()
+
+            def read_hash(path, expected_stat):
+                if path == unreadable:
+                    raise PermissionError("fixture read denied")
+                if path in (cloud, protected):
+                    self.fail(f"unexpected content read: {path.name}")
+                if path == first and retention._AGE_PREPARE_WORKERS > 1:
+                    if not later_finished.wait(5):
+                        self.fail("another age candidate did not finish hashing")
+                result = real_hash(path, expected_stat)
+                if path != first:
+                    later_finished.set()
+                return result
+
+            with self._log_scope(root), self._mtime_is_generation_time(), mock.patch.object(
+                retention, "_is_cloud_placeholder_stat",
+                side_effect=lambda file_stat: file_stat.st_size == len(b"offline"),
+            ), mock.patch.object(retention, "_sha256_with_identity", read_hash):
+                options = dict(scope=LOG_SCOPE, policy=policy, now=now, active_paths=(protected,))
+                with mock.patch.object(retention, "_AGE_PREPARE_WORKERS", 1):
+                    serial = plan_retention(root, **options)
+                later_finished.clear()
+                with mock.patch.object(retention, "_AGE_PREPARE_WORKERS", 4):
+                    parallel = plan_retention(root, **options)
+
+            self.assertEqual(parallel, serial)
+            rows = {Path(row["path"]): row for row in parallel["entries"]}
+            self.assertEqual(rows[unreadable]["retention_basis"], "identity_unstable_during_plan")
+            self.assertEqual(rows[unreadable]["action"], "keep")
+            self.assertEqual(rows[protected]["retention_basis"], "protected_current_active_or_referenced")
+            self.assertEqual(rows[cloud]["identity_mode"], "stat_only")
+            self.assertEqual(rows[older]["retention_basis"], "over_max_bytes_oldest_eligible")
+            self.assertEqual(rows[newer]["action"], "keep")
+            self.assertEqual(parallel["projected_bytes"], 30)
+
+    def test_interrupted_age_hash_aborts_plan_before_apply(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "logs"
+            expired = [
+                self._write(root / f"expired_{i:02}.log", age_seconds=600 + (40 - i))
+                for i in range(40)
+            ]
+            real_hash = retention._sha256_with_identity
+            attempted = []
+
+            def interrupt_first(path, expected_stat):
+                attempted.append(path)
+                if path == expired[0]:
+                    raise KeyboardInterrupt()
+                return real_hash(path, expected_stat)
+
+            with self._log_scope(root), self._mtime_is_generation_time(), mock.patch.object(
+                retention, "_sha256_with_identity", interrupt_first
+            ), self.assertRaises(KeyboardInterrupt):
+                retention.run_maintenance((LOG_SCOPE,), apply=True, max_age_days=0)
+
+            self.assertLess(len(attempted), len(expired))
+            self.assertEqual(set(root.iterdir()), set(expired))
+
+    def test_apply_rereads_receipt_after_stat_check_and_recounts_remaining_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "logs"
+            delete = self._write(root / "delete.log", age_seconds=600)
+            keep = self._write(root / "keep.log", age_seconds=600)
+            validate = retention._validate_entry_stat_identity
+
+            with self._log_scope(root), self._mtime_is_generation_time():
+                latest = self._write(retention._retry_root() / "latest.json", b"{}")
+
+                def protect_after_stat(entry, path):
+                    result = validate(entry, path)
+                    if path == keep:
+                        latest.write_text(json.dumps({"active": str(keep)}), encoding="utf-8")
+                    return result
+
+                with mock.patch.object(retention, "_validate_entry_stat_identity", protect_after_stat):
+                    result = retention.run_maintenance((LOG_SCOPE,), apply=True, max_age_days=0)
+
+            self.assertFalse(delete.exists())
+            self.assertTrue(keep.exists())
+            self.assertEqual(result["plans"][0]["planned_delete_count"], 2)
+            self.assertEqual(result["results"][0]["deleted"], [str(delete)])
+            self.assertEqual(result["results"][0]["skipped"], [
+                {"path": str(keep), "retention_basis": "newly_active_or_referenced"},
+            ])
+            remaining, = result["verification"]["plans"][0]["entries"]
+            self.assertEqual(remaining["path"], str(keep))
+            self.assertEqual(remaining["retention_basis"], "protected_current_active_or_referenced")
+            self.assertEqual(result["summary"]["observed_bytes"], keep.stat().st_size)
 
     def test_log_scope_includes_cache_fbx_pre_repair_and_partial_files(self):
         with tempfile.TemporaryDirectory() as temporary:

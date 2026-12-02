@@ -1875,6 +1875,11 @@ class GeneratorSyncTests(unittest.TestCase):
             leaf_ref = patched.by_guid["target-ref"]
             independent_base = patched.by_guid["target-branch-small"]
             independent_child = patched.by_guid["target-branch-child-2"]
+            for generator in (independent_base, independent_child):
+                original = target_root.find(
+                    f"./Generators/Generator[GUID='{patched.generator_guid(generator)}']"
+                )
+                self.assertEqual(ET.tostring(generator), ET.tostring(original))
             self.assertEqual(patched.generator_name(leaf_base), "Leaf 2")
             self.assertEqual(patched.base_ref_filter(leaf_ref), "Leaf 2")
             self.assertEqual(patched.parent["target-ref"], "target-leaf-base")
@@ -1896,6 +1901,71 @@ class GeneratorSyncTests(unittest.TestCase):
                 if item.attrib.get("Type") == "Leaf Mesh"
             ]
             self.assertEqual(len(leaf_meshes), 2)
+
+    def test_group_sync_preserves_baseref_placement_under_a_follower_only_branch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            master = folder / "master.spm"
+            target = folder / "target.spm"
+            write_spm(master, make_master())
+            root = ET.fromstring(make_target())
+            host = root.find("./Generators/Generator[GUID='target-knot']")
+            host.set("Type", "Branch")
+            host.find("Name").text = "Local reference host"
+            ref_link = root.find("./Links/Link[TargetGUID='target-ref']")
+            ref_link.find("SourceGUID").text = host.findtext("GUID")
+            ref = root.find("./Generators/Generator[GUID='target-ref']")
+            ref.find("Level").text = "4"
+            ref.find("./Properties/Property[Name='Settings:Base filter']/Value").text = "End 2"
+            write_spm(target, ET.tostring(root, encoding="unicode"))
+            mapping = {"Leaf 2": "Leaf", "BranchBig": "Branch", "BranchSmall": None, "End 2": "End"}
+            manifest = sync.set_master(sync.default_manifest(), master.name)
+            sync.assign_follower(manifest, master.name, target.name, mapping)
+            manifest_path = sync.save_manifest(folder, manifest)
+
+            before = {path: path.read_bytes() for path in (master, target, manifest_path)}
+            with self.assertRaisesRegex(sync.SyncError, "Local reference host.*target-ref"):
+                sync.apply_group_transaction(
+                    folder, master.name, [target.name], verify_speedtree=False,
+                )
+            self.assertEqual({path: path.read_bytes() for path in before}, before)
+            self.assertFalse((folder / "_spm_backups").exists())
+
+    def test_appended_sibling_keeps_existing_follower_guid_matched_after_reload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            master = folder / "master.spm"
+            target = folder / "target.spm"
+            write_spm(master, make_master())
+            root = ET.fromstring(make_target())
+            existing = root.find("./Generators/Generator[GUID='target-leaf-mesh']")
+            existing.find("Extra/m_nOrderValue").text = "9"
+            write_spm(target, ET.tostring(root, encoding="unicode"))
+            mapping = {
+                "Leaf 2": "Leaf", "BranchBig": "Branch", "BranchSmall": None, "End 2": "End",
+            }
+            manifest = sync.set_master(sync.default_manifest(), master.name)
+            sync.assign_follower(manifest, master.name, target.name, mapping)
+            sync.save_manifest(folder, manifest)
+
+            first = sync.apply_group_transaction(
+                folder, master.name, [target.name], verify_speedtree=False,
+            )
+            self.assertEqual(first["status"], "applied")
+            document = sync.SPMDocument.from_path(target)
+            leaves = [
+                document.by_guid[guid] for guid in document.child_guids("target-leaf-branch")
+                if document.generator_type(document.by_guid[guid]) == "Leaf Mesh"
+            ]
+            self.assertEqual(document.generator_guid(leaves[0]), "target-leaf-mesh")
+            self.assertEqual(leaves[0].findtext("Extra/m_nOrderValue"), "9")
+            self.assertEqual([property_value(leaf, "Leaves:Size") for leaf in leaves], ["2.0", "3.0"])
+            first_bytes = target.read_bytes()
+            again = sync.apply_group_transaction(
+                folder, master.name, [target.name], verify_speedtree=False,
+            )
+            self.assertEqual(again["status"], "up_to_date")
+            self.assertEqual(target.read_bytes(), first_bytes)
 
     def test_group_sync_removes_follower_extra_without_master_or_sibling_effects(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -142,7 +142,7 @@ class ConnectedRunContractTests(unittest.TestCase):
 
         outcome = execute_with_bounded_publish_retry(
             action,
-            capture_identity=lambda: {"digest": "same"},
+            capture_identity=lambda: {"digest": "same", "stable": True},
             ownership_is_current=lambda: True,
             sleep=sleeps.append,
         )
@@ -190,7 +190,7 @@ class ConnectedRunContractTests(unittest.TestCase):
                     )
                 ),
             )[-1],
-            capture_identity=lambda: {"digest": "same"},
+            capture_identity=lambda: {"digest": "same", "stable": True},
             ownership_is_current=lambda: True,
             sleep=lambda _delay: None,
         )
@@ -213,7 +213,7 @@ class ConnectedRunContractTests(unittest.TestCase):
 
         outcome = execute_with_bounded_publish_retry(
             action,
-            capture_identity=lambda: {"digest": "same"},
+            capture_identity=lambda: {"digest": "same", "stable": True},
             ownership_is_current=lambda: True,
             sleep=lambda _delay: self.fail("read denial must not retry"),
         )
@@ -358,7 +358,10 @@ class ConnectedRunContractTests(unittest.TestCase):
         self.assertIn("dependency_unstable", outcome["reason"])
 
     def test_publish_retry_stops_if_content_changes(self):
-        identities = iter(({"digest": "before"}, {"digest": "after"}))
+        identities = iter((
+            {"digest": "before", "stable": True},
+            {"digest": "after", "stable": True},
+        ))
         outcome = execute_with_bounded_publish_retry(
             lambda: (_ for _ in ()).throw(
                 retryable_publish_error(
@@ -376,6 +379,26 @@ class ConnectedRunContractTests(unittest.TestCase):
             outcome["classification"]["category"],
             "stale_or_superseded_evidence",
         )
+
+    def test_incomplete_evidence_blocks_attempt_and_publish_retry(self):
+        verified = {"digest": "same", "stable": True}
+        for incomplete in ({"digest": "same"}, {"stable": True}):
+            for baseline, captures, calls in (
+                (incomplete, [verified], 0),
+                (None, [incomplete], 0),
+                (verified, [verified, incomplete], 1),
+            ):
+                with self.subTest(incomplete=incomplete, baseline=baseline, calls=calls):
+                    action = mock.Mock(side_effect=retryable_publish_error())
+                    outcome = execute_with_bounded_publish_retry(
+                        action,
+                        capture_identity=mock.Mock(side_effect=captures),
+                        expected_identity=baseline,
+                        ownership_is_current=lambda: True,
+                        sleep=lambda _: self.fail("unverified retry"),
+                    )
+                    self.assertFalse(outcome["ok"])
+                    self.assertEqual(action.call_count, calls)
 
     def test_retry_plan_selects_only_failed_unit_and_any_content_drift_invalidates(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -761,6 +784,60 @@ class ConnectedRunContractTests(unittest.TestCase):
                 {"production_code_identity": changed_content},
             )[unit["unit_id"]]
             self.assertNotEqual(first["digest"], third["digest"])
+
+    def test_old_code_receipt_requires_exact_manifest_for_retry(self):
+        import connected_run as contract
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            code = root / "spm_generator_sync" / "connected_run.py"
+            code.parent.mkdir()
+            code.write_bytes(b"VALUE = 1\n")
+            cache = root / ".venv" / "extra.py"
+            cache.parent.mkdir()
+            cache.write_bytes(b"VALUE = 2\n")
+            for name in ("master.spm", "follower.spm", "spm_generator_sync.json"):
+                (root / name).write_bytes(b"{}")
+            units = connected_unit_records([{
+                "folder": root,
+                "master": "master.spm",
+                "names": ["follower.spm"],
+            }], [])
+            with mock.patch.object(contract, "__file__", str(code)):
+                current = {
+                    "production_code_identity": contract.production_code_identity()
+                }
+
+            # Original scanner's digests of this fixture with/without .venv.
+            for count, digest in (
+                (1, "68909d5fc68f31cecb66fa534baddf2886962f9b665f39845b3548f9d3f56a73"),
+                (2, "a3532f8b69c9b73d359a09e4e64b683275f3c0a5c67e2048e1fcb5a54e75ed65"),
+            ):
+                with self.subTest(source_count=count):
+                    old = {"production_code_identity": {
+                        "algorithm": "sha256",
+                        "root": str(root),
+                        "source_count": count,
+                        "manifest_sha256": digest,
+                        "stable": True,
+                        "errors": [],
+                    }}
+                    identities = scope_dependency_identities(units, old)
+                    results = new_unit_results(units, identities)
+                    results[0].update(
+                        outcome="failed",
+                        dependency_identity=identities[units[0]["unit_id"]],
+                    )
+                    report = {"schema_version": 2, "unit_results": results}
+                    self.assertEqual(legacy_or_current_summary(report)["failures"], 1)
+                    if count == 1:
+                        plan = validate_failed_retry_plan(report, units, current)
+                        self.assertEqual(plan["units"], units)
+                    else:
+                        with self.assertRaisesRegex(
+                            RetryPlanInvalid, "dependency identity changed"
+                        ):
+                            validate_failed_retry_plan(report, units, current)
 
     def test_cluster_producer_probe_diagnostics_do_not_change_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1292,6 +1369,13 @@ class ConnectedRunContractTests(unittest.TestCase):
         self.assertEqual(result["counts"]["cluster"]["succeeded"], 31)
         self.assertEqual(result["counts"]["failures"], 9)
         self.assertEqual(result["report"]["sha256"], report_file_identity(FIXTURE)["sha256"])
+
+    def test_selected_apply_success_keeps_engine_status_in_completed_receipt(self):
+        for status in ("applied", "up_to_date"):
+            with self.subTest(status=status):
+                receipt = shared_queue_result({"status": status}, 7)
+                self.assertEqual(receipt["run_status"], status)
+                self.assertEqual(receipt["outcome"], "completed")
 
     def test_retry_source_requires_exact_terminal_queue_anchor(self):
         with tempfile.TemporaryDirectory() as temporary:

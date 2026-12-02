@@ -175,14 +175,28 @@ def _is_nested_vcs_root(path):
     return any((path / marker).exists() for marker in VCS_ROOT_MARKER_NAMES)
 
 
-def _production_sources(repo_root: Path):
+def iter_production_sources(
+    repo_root: Path, *, excluded_directory_names=(), excluded_directory_prefixes=()
+):
+    """Walk repository Python sources, pruning excluded subtrees before descent."""
     repo_root = Path(repo_root).resolve()
     ignored_directories, ignored_files = _git_ignored_paths(repo_root)
+    excluded_names = IGNORED_DIRECTORY_NAMES.union(
+        name.casefold() for name in excluded_directory_names
+    )
     structural_prefixes = frozenset(
         tuple(part.casefold() for part in prefix)
-        for prefix in IGNORED_REPO_RELATIVE_DIRECTORY_PREFIXES
+        for prefix in IGNORED_REPO_RELATIVE_DIRECTORY_PREFIXES.union(
+            excluded_directory_prefixes
+        )
     )
-    for current_root, directories, filenames in os.walk(repo_root):
+
+    def raise_walk_error(exc):
+        raise CompileGateError(f"Python source enumeration failed: {exc}") from exc
+
+    for current_root, directories, filenames in os.walk(
+        repo_root, onerror=raise_walk_error
+    ):
         current = Path(current_root)
         current_parts = _normalized_relative_parts(
             current.relative_to(repo_root)
@@ -192,7 +206,7 @@ def _production_sources(repo_root: Path):
             relative_parts = current_parts + (name.casefold(),)
             child = current / name
             if (
-                name.casefold() in IGNORED_DIRECTORY_NAMES
+                name.casefold() in excluded_names
                 or name.casefold() in VCS_ROOT_MARKER_NAMES
                 or _has_prefix(relative_parts, structural_prefixes)
                 or _has_prefix(relative_parts, ignored_directories)
@@ -250,7 +264,7 @@ def _production_source_snapshot(repo_root):
     repo_root = Path(repo_root).resolve()
     snapshots = []
     records = []
-    for path in _production_sources(repo_root):
+    for path in iter_production_sources(repo_root):
         try:
             payload = path.read_bytes()
         except OSError as exc:

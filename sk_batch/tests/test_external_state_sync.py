@@ -130,7 +130,7 @@ class ExternalStateSyncTests(unittest.TestCase):
         app._blend_status_text = mock.Mock(side_effect=AssertionError("unchanged Blend should not be re-audited"))
         app._poll_live_file_status_worker(1, [(self.iid, self.spm, (), signature)])
         events = list(app.ui_queue.queue)
-        self.assertIn(("cell", (self.iid, "push_status", "완료 (현재 최신)")), events)
+        self.assertIn(("live_status_cell", (1, (self.iid, "push_status", "완료 (현재 최신)"))), events)
         self.assertEqual(app.state[self.iid]["push_status_kind"], "imported_ok")
         self.assertEqual(signature, app._live_status_signature(self.spm))
 
@@ -154,6 +154,188 @@ class ExternalStateSyncTests(unittest.TestCase):
         app.scan(prepared={"spms": [self.spm], "cluster_sources": []}, generation=1)
         self.assertEqual(app.tree.rows[self.iid]["values"][3], "완료 (현재 최신)")
         self.assertEqual(sk_common.load_state()[self.iid]["push_status_kind"], "imported_ok")
+
+    def make_async_window(self, gui):
+        app = gui.App.__new__(gui.App)
+        app.root = mock.Mock()
+        app.root_var = FakeVar(str(self.root))
+        app.cfg = {"root": str(self.root)}
+        app._collect_cfg = lambda: dict(app.cfg)
+        app._collect_scan_result = mock.Mock(return_value={
+            "spms": [self.spm], "cluster_sources": [],
+        })
+        app.items = {}
+        app.tree = FakeTree()
+        app.tree.set = mock.Mock()
+        app.checked_rows = FakeCheckedRows()
+        app.progress_var = mock.Mock()
+        app.btn_check, app.btn_blender, app.btn_push = (mock.Mock() for _ in range(3))
+        app.log = mock.Mock()
+        app.ui_queue = queue.Queue()
+        app._live_poll_active = False
+        app.state_lock = threading.RLock()
+        app.state = sk_common.load_state()
+        app._assembly_output_state = mock.Mock(return_value={
+            "kind": "stale_content", "current": False,
+        })
+        for name in ("save_config", "save_leaf_contract_cache"):
+            patch = mock.patch.object(gui, name)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return app
+
+    def paint_scan(self, app):
+        app.scan()
+        app.scan_worker.join(5)
+        self.assertFalse(app.scan_worker.is_alive())
+        app._drain_ui_queue()
+
+    def poll(self, app, *, drain=True):
+        # Run the real timer callback and row pool. Leave Tk delivery under
+        # test control so an old result can cross the next scan boundary.
+        finished = threading.Event()
+        worker = app._poll_live_file_status_worker
+
+        def observed_worker(*args):
+            try:
+                worker(*args)
+            finally:
+                finished.set()
+
+        with mock.patch.object(app, "_poll_live_file_status_worker", observed_worker):
+            app._poll_live_file_statuses()
+            self.assertTrue(finished.wait(5))
+        if drain:
+            app._drain_ui_queue()
+
+    def seed_current_import(self, gui):
+        outputs = self.fixture_push()
+        sk_common.save_state({self.iid: {
+            "blend_status": "최신 ✓",
+            "live_status_signature": gui.App._live_status_signature(self.spm, ()),
+        }})
+        publish_push_result(outputs, {
+            "status": "ok", "manifest_fingerprint": "export-1",
+            "unreal_result": {"status": "imported_ok"},
+        })
+        return outputs
+
+    def test_async_scan_checks_push_once_off_tk_using_current_external_receipt(self):
+        gui = load_gui_module()
+        outputs = self.seed_current_import(gui)
+        app = self.make_async_window(gui)
+        key = (self.iid, "push_status")
+        original = app._current_push_status_text
+        threads = []
+
+        def observed_status(iid, spm):
+            threads.append(threading.current_thread())
+            return original(iid, spm)
+
+        with mock.patch.object(app, "_current_push_status_text", observed_status):
+            self.paint_scan(app)
+            self.assertIn("확인 대기", app._table_full_values[key])
+            self.assertEqual(threads, [])
+            self.assertEqual(sk_common.load_state()[self.iid]["push_status_kind"], "imported_ok")
+            for button in (app.btn_check, app.btn_blender, app.btn_push):
+                button.configure.assert_called_once_with(state="disabled")
+            publish_push_result(outputs, {
+                "status": "exported_pending_unreal", "manifest_fingerprint": "export-1",
+            })
+            self.poll(app)
+            self.assertEqual(app._table_full_values[key], "export 완료 · Unreal 대기")
+            self.assertEqual(len(threads), 1)
+            self.assertIsNot(threads[0], threading.current_thread())
+            app._assembly_output_state.assert_not_called()
+            for button in (app.btn_check, app.btn_blender, app.btn_push):
+                button.configure.assert_called_with(state="normal")
+
+            # No new state JSON or blend edit accompanies a damaged export.
+            outputs["manifest"].write_text("{", encoding="utf-8")
+            self.poll(app)
+            self.assertIn("manifest 항목 오류", app._table_full_values[key])
+            self.assertEqual(len(threads), 2)
+
+    def test_first_worker_error_clears_old_success_reports_failure_and_retries(self):
+        gui = load_gui_module()
+        self.seed_current_import(gui)
+        app = self.make_async_window(gui)
+        self.paint_scan(app)
+        with mock.patch.object(app, "_current_push_status_text", side_effect=OSError("receipt offline")):
+            self.poll(app)
+        self.assertIn("확인 실패", app._table_full_values[(self.iid, "push_status")])
+        self.assertIn("receipt offline", app.state[self.iid]["live_status_error"])
+        self.assertIsNone(app.items[self.iid]["live_status_signature"])
+        self.assertIn("1개", app.progress_var.set.call_args.args[0])
+        self.assertIn("자동 재시도", app.progress_var.set.call_args.args[0])
+        app.btn_check.configure.assert_called_with(state="normal")
+
+        self.poll(app)
+        self.assertEqual(app._table_full_values[(self.iid, "push_status")], "완료 (현재 최신)")
+        self.assertNotIn("live_status_error", sk_common.load_state()[self.iid])
+
+    def test_paint_preserves_saved_push_error_for_failed_retry(self):
+        gui = load_gui_module()
+        failure = {"kind": "data_error", "message": "import failed"}
+        sk_common.save_state({self.iid: {
+            "push_status_kind": failure["kind"],
+            "push_status": "실패: import failed",
+            "push_status_error": failure,
+        }})
+        app = self.make_async_window(gui)
+        self.paint_scan(app)
+        self.assertEqual(app._table_full_values[(self.iid, "push_status")], "실패: import failed")
+        self.poll(app)
+        self.assertEqual(sk_common.load_state()[self.iid]["push_status_error"], failure)
+
+    def test_initial_state_refresh_failure_is_reported_and_the_next_poll_recovers(self):
+        gui = load_gui_module()
+        self.seed_current_import(gui)
+        app = self.make_async_window(gui)
+        app.scan()
+        app.scan_worker.join(5)
+        self.assertFalse(app.scan_worker.is_alive())
+        # Discovery has finished, but Tk has yet to accept its new rows.
+        with mock.patch.object(gui.threading, "Thread") as poll_thread:
+            app._poll_live_file_statuses()
+            poll_thread.assert_not_called()
+        app._drain_ui_queue()
+        key = (self.iid, "push_status")
+        self.assertIn("확인 대기", app._table_full_values[key])
+
+        app.root.after.reset_mock()
+        with mock.patch.object(gui, "refresh_state", side_effect=OSError("state unavailable")):
+            self.poll(app)
+        self.assertNotIn("완료", app._table_full_values[key])
+        self.assertIn("state unavailable", app.log.call_args.args[0])
+        self.assertIn("1개", app.progress_var.set.call_args.args[0])
+        self.assertIn("자동 재시도", app.progress_var.set.call_args.args[0])
+        app.root.after.assert_any_call(10000, app._poll_live_file_statuses)
+        app.btn_check.configure.assert_called_with(state="normal")
+
+        self.poll(app)
+        self.assertEqual(app._table_full_values[key], "완료 (현재 최신)")
+
+    def test_queued_audit_and_scan_errors_apply_only_to_the_current_generation(self):
+        gui = load_gui_module()
+        self.seed_current_import(gui)
+        app = self.make_async_window(gui)
+        self.paint_scan(app)
+        previous = app._scan_generation
+        self.poll(app, drain=False)
+        app.ui_queue.put(("scan_done", (previous, None, IOError("old discovery"))))
+        with mock.patch.object(app, "_set_table_cell", wraps=app._set_table_cell) as render:
+            self.paint_scan(app)
+            self.assertNotIn(mock.call(self.iid, "push_status", "완료 (현재 최신)"), render.call_args_list)
+        for button in (app.btn_check, app.btn_blender, app.btn_push):
+            self.assertNotIn(mock.call(state="normal"), button.configure.call_args_list)
+        self.assertFalse(any("old discovery" in str(call) for call in app.log.call_args_list))
+
+        app._collect_scan_result.side_effect = IOError("new discovery")
+        self.paint_scan(app)
+        app.btn_check.configure.assert_called_with(state="normal")
+        app.progress_var.set.assert_called_with("스캔 실패")
+        self.assertIn("new discovery", app.log.call_args.args[0])
 
     def test_deferred_receipt_retains_proof_for_another_process(self):
         outputs = self.fixture_push()

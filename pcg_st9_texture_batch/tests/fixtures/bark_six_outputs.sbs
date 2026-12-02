@@ -1,0 +1,245 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Six Cluster render outputs. The Normal instance has an explicit pin; the single-output filters use implicit pins. -->
+<package>
+  <identifier v="Bark test"/><formatVersion v="1.1.0.202502"/><updaterVersion v="1.1.0.202502"/>
+  <fileUID v="{00000000-0000-4000-8000-000000000001}"/><versionUID v="0"/>
+  <dependencies>
+    <dependency><filename v="?himself"/><uid v="1"/><type v="package"/><fileUID v="0"/><versionUID v="0"/></dependency>
+    <dependency><filename v="Cluster_System_01.sbsar"/><uid v="2"/><type v="package"/><fileUID v="0"/><versionUID v="0"/></dependency>
+    <dependency><filename v="sbs://normal_invert.sbs"/><uid v="3"/><type v="package"/><fileUID v="0"/><versionUID v="0"/></dependency>
+  </dependencies>
+  <content><graph>
+    <identifier v="T_bark"/><uid v="5"/>
+    <graphOutputs>
+      <graphoutput><identifier v="color"/><uid v="400"/></graphoutput>
+      <graphoutput><identifier v="extra"/><uid v="401"/></graphoutput>
+      <graphoutput><identifier v="normal"/><uid v="402"/></graphoutput>
+      <graphoutput><identifier v="height"/><uid v="403"/></graphoutput>
+      <graphoutput><identifier v="opacity"/><uid v="404"/></graphoutput>
+      <graphoutput><identifier v="subsurface"/><uid v="405"/></graphoutput>
+    </graphOutputs>
+    <compNodes>
+      <compNode>
+        <uid v="10"/>
+        <compOutputs>
+          <compOutput><uid v="11"/><comptype v="1"/></compOutput>
+        </compOutputs>
+        <compImplementation><compFilter><filter v="uniform"/>
+          <parameters>
+            <parameter><name v="colorswitch"/><relativeTo v="0"/><paramValue><constantValueBool v="1"/></paramValue></parameter>
+            <parameter><name v="outputcolor"/><relativeTo v="0"/><paramValue><constantValueFloat4 v="0.4 0.2 0.1 1"/></paramValue></parameter>
+          </parameters>
+        </compFilter></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="20"/>
+        <compOutputs>
+          <compOutput><uid v="21"/><comptype v="2"/></compOutput>
+        </compOutputs>
+        <compImplementation><compFilter><filter v="uniform"/>
+          <parameters>
+            <parameter><name v="colorswitch"/><relativeTo v="0"/><paramValue><constantValueBool v="0"/></paramValue></parameter>
+            <parameter><name v="outputcolor"/><relativeTo v="0"/><paramValue><constantValueFloat4 v="0.25 0.25 0.25 1"/></paramValue></parameter>
+          </parameters>
+        </compFilter></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="30"/>
+        <compOutputs>
+          <compOutput><uid v="31"/><comptype v="2"/></compOutput>
+        </compOutputs>
+        <compImplementation><compFilter><filter v="uniform"/>
+          <parameters>
+            <parameter><name v="colorswitch"/><relativeTo v="0"/><paramValue><constantValueBool v="0"/></paramValue></parameter>
+            <parameter><name v="outputcolor"/><relativeTo v="0"/><paramValue><constantValueFloat4 v="0.5 0.5 0.5 1"/></paramValue></parameter>
+          </parameters>
+        </compFilter></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="40"/>
+        <compOutputs>
+          <compOutput><uid v="41"/><comptype v="2"/></compOutput>
+        </compOutputs>
+        <compImplementation><compFilter><filter v="uniform"/>
+          <parameters>
+            <parameter><name v="colorswitch"/><relativeTo v="0"/><paramValue><constantValueBool v="0"/></paramValue></parameter>
+            <parameter><name v="outputcolor"/><relativeTo v="0"/><paramValue><constantValueFloat4 v="0.75 0.75 0.75 1"/></paramValue></parameter>
+          </parameters>
+        </compFilter></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="50"/>
+        <compOutputs>
+          <compOutput><uid v="51"/><comptype v="2"/></compOutput>
+        </compOutputs>
+        <compImplementation><compFilter><filter v="uniform"/>
+          <parameters>
+            <parameter><name v="colorswitch"/><relativeTo v="0"/><paramValue><constantValueBool v="0"/></paramValue></parameter>
+            <parameter><name v="outputcolor"/><relativeTo v="0"/><paramValue><constantValueFloat4 v="1 1 1 1"/></paramValue></parameter>
+          </parameters>
+        </compFilter></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="60"/>
+        <compOutputs>
+          <compOutput><uid v="61"/><comptype v="1"/></compOutput>
+        </compOutputs>
+        <compImplementation><compFilter><filter v="uniform"/>
+          <parameters>
+            <parameter><name v="colorswitch"/><relativeTo v="0"/><paramValue><constantValueBool v="1"/></paramValue></parameter>
+            <parameter><name v="outputcolor"/><relativeTo v="0"/><paramValue><constantValueFloat4 v="0.5 0.5 1 1"/></paramValue></parameter>
+          </parameters>
+        </compFilter></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="110"/>
+        <connections>
+          <connection><identifier v="input1"/><connRef v="10"/></connection>
+        </connections>
+        <compOutputs>
+          <compOutput><uid v="111"/><comptype v="1"/></compOutput>
+        </compOutputs>
+        <compImplementation><compFilter><filter v="transformation"/><parameters/></compFilter></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="120"/>
+        <connections>
+          <connection><identifier v="input1"/><connRef v="20"/></connection>
+        </connections>
+        <compOutputs>
+          <compOutput><uid v="121"/><comptype v="2"/></compOutput>
+        </compOutputs>
+        <compImplementation><compFilter><filter v="transformation"/><parameters/></compFilter></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="130"/>
+        <connections>
+          <connection><identifier v="input1"/><connRef v="30"/></connection>
+        </connections>
+        <compOutputs>
+          <compOutput><uid v="131"/><comptype v="2"/></compOutput>
+        </compOutputs>
+        <compImplementation><compFilter><filter v="transformation"/><parameters/></compFilter></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="140"/>
+        <connections>
+          <connection><identifier v="input1"/><connRef v="40"/></connection>
+        </connections>
+        <compOutputs>
+          <compOutput><uid v="141"/><comptype v="2"/></compOutput>
+        </compOutputs>
+        <compImplementation><compFilter><filter v="transformation"/><parameters/></compFilter></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="160"/>
+        <connections>
+          <connection><identifier v="Normal"/><connRef v="60"/></connection>
+        </connections>
+        <compOutputs>
+          <compOutput><uid v="161"/><comptype v="1"/></compOutput>
+        </compOutputs>
+        <compImplementation><compInstance>
+          <path v="pkg:///normal_invert?dependency=3"/>
+          <parameters/>
+          <outputBridgings>
+            <outputBridging><uid v="161"/><identifier v="normal"/></outputBridging>
+          </outputBridgings>
+        </compInstance></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="300"/>
+        <connections>
+          <connection><identifier v="Normal"/><connRef v="160"/><connRefOutput v="161"/></connection>
+          <connection><identifier v="Opacity"/><connRef v="50"/></connection>
+          <connection><identifier v="Base_Color"/><connRef v="110"/></connection>
+          <connection><identifier v="Height"/><connRef v="120"/></connection>
+          <connection><identifier v="Roughness"/><connRef v="130"/></connection>
+          <connection><identifier v="Ambient_Occlusion"/><connRef v="140"/></connection>
+        </connections>
+        <GUILayout><gpos v="100 140 0"/></GUILayout>
+        <compOutputs>
+          <compOutput><uid v="301"/><comptype v="1"/></compOutput>
+          <compOutput><uid v="302"/><comptype v="1"/></compOutput>
+          <compOutput><uid v="303"/><comptype v="2"/></compOutput>
+          <compOutput><uid v="304"/><comptype v="2"/></compOutput>
+          <compOutput><uid v="305"/><comptype v="2"/></compOutput>
+          <compOutput><uid v="306"/><comptype v="2"/></compOutput>
+          <compOutput><uid v="307"/><comptype v="1"/></compOutput>
+          <compOutput><uid v="308"/><comptype v="1"/></compOutput>
+          <compOutput><uid v="309"/><comptype v="1"/></compOutput>
+          <compOutput><uid v="310"/><comptype v="2"/></compOutput>
+        </compOutputs>
+        <compImplementation><compInstance>
+          <path v="pkg:///Cluster_System_01?dependency=2"/>
+          <parameters>
+            <parameter><name v="height_auto_levels"/><relativeTo v="0"/><paramValue><constantValueBool v="1"/></paramValue></parameter>
+          </parameters>
+          <outputBridgings>
+            <outputBridging><uid v="301"/><identifier v="basecolor"/></outputBridging>
+            <outputBridging><uid v="302"/><identifier v="normal"/></outputBridging>
+            <outputBridging><uid v="303"/><identifier v="roughness"/></outputBridging>
+            <outputBridging><uid v="304"/><identifier v="metallic"/></outputBridging>
+            <outputBridging><uid v="305"/><identifier v="height"/></outputBridging>
+            <outputBridging><uid v="306"/><identifier v="ambientocclusion"/></outputBridging>
+            <outputBridging><uid v="307"/><identifier v="subsurface"/></outputBridging>
+            <outputBridging><uid v="308"/><identifier v="color"/></outputBridging>
+            <outputBridging><uid v="309"/><identifier v="extra"/></outputBridging>
+            <outputBridging><uid v="310"/><identifier v="opacity"/></outputBridging>
+          </outputBridgings>
+        </compInstance></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="450"/>
+        <connections>
+          <connection><identifier v="inputNodeOutput"/><connRef v="300"/><connRefOutput v="308"/></connection>
+        </connections>
+        <compImplementation><compOutputBridge><output v="400"/></compOutputBridge></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="451"/>
+        <connections>
+          <connection><identifier v="inputNodeOutput"/><connRef v="300"/><connRefOutput v="309"/></connection>
+        </connections>
+        <compImplementation><compOutputBridge><output v="401"/></compOutputBridge></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="452"/>
+        <connections>
+          <connection><identifier v="inputNodeOutput"/><connRef v="300"/><connRefOutput v="302"/></connection>
+        </connections>
+        <compImplementation><compOutputBridge><output v="402"/></compOutputBridge></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="453"/>
+        <connections>
+          <connection><identifier v="inputNodeOutput"/><connRef v="300"/><connRefOutput v="305"/></connection>
+        </connections>
+        <compImplementation><compOutputBridge><output v="403"/></compOutputBridge></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="454"/>
+        <connections>
+          <connection><identifier v="inputNodeOutput"/><connRef v="300"/><connRefOutput v="310"/></connection>
+        </connections>
+        <compImplementation><compOutputBridge><output v="404"/></compOutputBridge></compImplementation>
+      </compNode>
+      <compNode>
+        <uid v="455"/>
+        <connections>
+          <connection><identifier v="inputNodeOutput"/><connRef v="300"/><connRefOutput v="307"/></connection>
+        </connections>
+        <compImplementation><compOutputBridge><output v="405"/></compOutputBridge></compImplementation>
+      </compNode>
+    </compNodes>
+    <baseParameters/>
+    <root><rootOutputs>
+      <rootOutput><output v="400"/><format v="0"/><usertag v=""/></rootOutput>
+      <rootOutput><output v="401"/><format v="0"/><usertag v=""/></rootOutput>
+      <rootOutput><output v="402"/><format v="0"/><usertag v=""/></rootOutput>
+      <rootOutput><output v="403"/><format v="0"/><usertag v=""/></rootOutput>
+      <rootOutput><output v="404"/><format v="0"/><usertag v=""/></rootOutput>
+      <rootOutput><output v="405"/><format v="0"/><usertag v=""/></rootOutput>
+    </rootOutputs></root>
+  </graph></content>
+</package>

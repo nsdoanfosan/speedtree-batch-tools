@@ -7,6 +7,7 @@ its FBX serializer is assigning geometry vertices and deform clusters.
 
 import base64
 import bisect
+import hashlib
 import json
 import math
 from array import array
@@ -35,6 +36,10 @@ LEGACY_DECLARED_BLENDER_XYZ_FROM_NATIVE_XYZ = (
 
 class NativeReceiptError(RuntimeError):
     """Raised when native evidence is stale, incomplete, or inconsistent."""
+
+
+class NativeReceiptFingerprintMismatch(NativeReceiptError):
+    """The requested historical receipt has been replaced by different bytes."""
 
 
 def _windows_write_time_100ns(path):
@@ -121,12 +126,71 @@ def native_tangent_to_blender_world(receipt, direction):
     return _unit_float3(direction, "authored node tangent")
 
 
-def load_native_export_receipt(path, *, source_spm=None):
-    """Load one fresh native receipt without any SPM-side reconstruction."""
+def _native_bone_id(value, field):
+    if type(value) is not int or value < 0:
+        raise NativeReceiptError(f"native {field} must be a nonnegative integer")
+    return value
+
+
+def validate_native_root_mappings(mappings, skeleton_bones):
+    """Check the receipt's distinct start-cluster identities against an ordered FBX skeleton."""
+    if (
+        not skeleton_bones
+        or skeleton_bones[0].get("index") != 0
+        or skeleton_bones[0].get("parent_index") != -1
+        or not skeleton_bones[0].get("name")
+    ):
+        raise NativeReceiptError("native receipt has no index-zero FBX skeleton root")
+    if not isinstance(mappings, list):
+        raise NativeReceiptError("native root mappings must be a list")
+    root_name = skeleton_bones[0]["name"]
+    names = {bone["name"] for bone in skeleton_bones}
+    cluster_by_bone, bone_by_cluster = {}, {}
+    for row in mappings:
+        if not isinstance(row, dict):
+            raise NativeReceiptError("native root mapping row is invalid")
+        bone_id = _native_bone_id(row.get("bone_id"), "influence bone_id")
+        name = row.get("exported_cluster_name")
+        if row.get("native_root") is not (bone_id == 0) or not isinstance(name, str):
+            raise NativeReceiptError("native root mapping is inconsistent")
+        if bone_id == 0 and name == "":
+            continue
+        if name not in names or (name == root_name) != (bone_id == 0):
+            raise NativeReceiptError(f"native bone ID {bone_id} conflicts with FBX cluster {name!r}")
+        if cluster_by_bone.setdefault(bone_id, name) != name:
+            raise NativeReceiptError("one native bone ID names different FBX start clusters")
+        if bone_by_cluster.setdefault(name, bone_id) != bone_id:
+            raise NativeReceiptError("one FBX start cluster names different native bone IDs")
+
+
+def _ranges_touch_vertices(ranges, sorted_vertices):
+    for first, last in ranges:
+        index = bisect.bisect_left(sorted_vertices, first)
+        if index < len(sorted_vertices) and sorted_vertices[index] <= last:
+            return True
+    return False
+
+
+def load_native_export_receipt(
+    path, *, source_spm=None, skeleton_bones=None, expected_sha256=None, root_mappings_out=None,
+    materialized_vertices_by_geometry=None,
+):
+    """Validate an export or replay a pinned receipt for specific saved vertices."""
+    queried_vertices = None
+    if materialized_vertices_by_geometry is not None:
+        if source_spm is not None or expected_sha256 is None or skeleton_bones is None:
+            raise NativeReceiptError("materialized replay requires the pinned receipt and final Skeleton")
+        queried_vertices = {
+            ordinal: sorted(indices) for ordinal, indices in materialized_vertices_by_geometry.items()
+        }
     receipt_path = Path(path).resolve()
     try:
-        payload = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        content = receipt_path.read_bytes()
+        if expected_sha256 is not None and hashlib.sha256(content).hexdigest() != expected_sha256:
+            raise NativeReceiptFingerprintMismatch("native SpeedTree receipt content differs from its fingerprint")
+        payload = json.loads(content.decode("utf-8"))
+        del content
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise NativeReceiptError(
             f"native SpeedTree receipt cannot be read: {receipt_path}"
         ) from exc
@@ -213,12 +277,14 @@ def load_native_export_receipt(path, *, source_spm=None):
     bone_ids = set()
     for row in payload.get("bones") or []:
         try:
-            bone_id = int(row.get("id"))
-            parent_id = int(row.get("parent_id"))
+            bone_id = _native_bone_id(row.get("id"), "bone id")
+            parent_id = _native_bone_id(row.get("parent_id"), "bone parent_id")
         except (AttributeError, TypeError, ValueError) as exc:
             raise NativeReceiptError("native SpeedTree bone row is invalid") from exc
         if bone_id in bone_ids:
             raise NativeReceiptError("native SpeedTree bone IDs are not unique")
+        if bone_id == 0 and parent_id != 0:
+            raise NativeReceiptError("native Root bone cannot have a nonzero parent")
         bone_ids.add(bone_id)
         checked_bones.append({
             **row,
@@ -260,22 +326,18 @@ def load_native_export_receipt(path, *, source_spm=None):
             current = parent_by_bone_id[current]
 
     checked_instances = []
+    cluster_by_bone = {}
+    bone_by_cluster = {}
+    has_unnamed_root = False
     for row in payload.get("generated_instances") or []:
         try:
             geometry_ordinal = int(row.get("geometry_ordinal"))
-            source_bone_id = int(row.get("source_bone_id"))
+            source_bone_id = _native_bone_id(row.get("source_bone_id"), "source_bone_id")
             source_object_id = int(row.get("native_source_object_id") or 0)
         except (AttributeError, TypeError, ValueError) as exc:
             raise NativeReceiptError("native generated-instance row is invalid") from exc
-        if (
-            source_bone_id == 0
-            and source_object_id != 0
-            and not str(row.get("source_rtti") or "").strip()
-        ):
-            raise NativeReceiptError(
-                "native Root binding has an unresolved runtime source object; "
-                "regenerate with the current SpeedTree exporter"
-            )
+        if source_bone_id and source_bone_id not in bone_ids:
+            raise NativeReceiptError("native source_bone_id is absent from the receipt")
         if not 0 <= geometry_ordinal < len(checked_geometries):
             raise NativeReceiptError("native generated-instance geometry is invalid")
         maximum = checked_geometries[geometry_ordinal]["vertex_count"] - 1
@@ -292,6 +354,18 @@ def load_native_export_receipt(path, *, source_spm=None):
             previous_last = last
         if not checked_ranges:
             raise NativeReceiptError("native generated instance has no vertex range")
+        if (
+            source_bone_id == 0
+            and source_object_id != 0
+            and not str(row.get("source_rtti") or "").strip()
+            and (queried_vertices is None or _ranges_touch_vertices(
+                checked_ranges, queried_vertices.get(geometry_ordinal, ()),
+            ))
+        ):
+            raise NativeReceiptError(
+                "native Root binding has an unresolved runtime source object; "
+                "regenerate with the current SpeedTree exporter"
+            )
 
         checked = {
             **row,
@@ -299,8 +373,9 @@ def load_native_export_receipt(path, *, source_spm=None):
             "source_bone_id": source_bone_id,
             "vertex_ranges": checked_ranges,
         }
-        if row.get("node_guid"):
-            checked["node_guid"] = _guid(row.get("node_guid"), "node GUID")
+        node_guid = row.get("node_guid")
+        if node_guid:
+            checked["node_guid"] = _guid(node_guid, "node GUID")
             if row.get("parent_guid"):
                 checked["parent_guid"] = _guid(
                     row.get("parent_guid"), "parent GUID"
@@ -317,29 +392,39 @@ def load_native_export_receipt(path, *, source_spm=None):
                     row.get("authored_tangent_native_unit"),
                     "authored node tangent",
                 )
+        # Assembly can also resolve owners without a GUID from their vertex ranges.
+        authored_influences = row.get("authored_position_influences")
+        if node_guid or authored_influences:
             influences = []
-            for influence in row.get("authored_position_influences") or []:
+            for influence in authored_influences or []:
                 try:
                     weight = float(influence.get("weight"))
-                    mapping_bone_id = int(influence.get("bone_id"))
-                except (AttributeError, TypeError, ValueError) as exc:
+                    mapping_bone_id = _native_bone_id(influence.get("bone_id"), "influence bone_id")
+                except (AttributeError, TypeError, ValueError, OverflowError) as exc:
                     raise NativeReceiptError("native influence is invalid") from exc
-                cluster_name = str(
-                    influence.get("exported_cluster_name") or ""
-                )
+                # Every supported producer writes the flag from this same native ID.
+                if influence.get("native_root") is not (mapping_bone_id == 0):
+                    raise NativeReceiptError(
+                        "native influence native_root must be a boolean matching bone_id == 0"
+                    )
+                if mapping_bone_id != 0 and mapping_bone_id not in bone_ids:
+                    raise NativeReceiptError("native influence bone_id is absent from the receipt")
+                cluster_name = influence.get("exported_cluster_name")
                 if (
                     not math.isfinite(weight)
                     or weight <= 0.0
                     or influence.get("mapping_node") != "start"
-                    or (
-                        not cluster_name
-                        and not (
-                            mapping_bone_id == 0
-                            and influence.get("native_root") is True
-                        )
-                    )
+                    or not isinstance(cluster_name, str)
+                    or (not cluster_name and influence.get("native_root") is not True)
                 ):
                     raise NativeReceiptError("native influence identity is incomplete")
+                if cluster_name:
+                    if cluster_by_bone.setdefault(mapping_bone_id, cluster_name) != cluster_name:
+                        raise NativeReceiptError("one native bone ID names different FBX start clusters")
+                    if bone_by_cluster.setdefault(cluster_name, mapping_bone_id) != mapping_bone_id:
+                        raise NativeReceiptError("one FBX start cluster names different native bone IDs")
+                else:
+                    has_unnamed_root = True
                 influences.append({
                     **influence,
                     "bone_id": mapping_bone_id,
@@ -350,6 +435,19 @@ def load_native_export_receipt(path, *, source_spm=None):
                 raise NativeReceiptError("native authored-position weights are invalid")
             checked["authored_position_influences"] = influences
         checked_instances.append(checked)
+
+    if skeleton_bones is not None or root_mappings_out is not None:
+        pairs = list(cluster_by_bone.items())
+        if has_unnamed_root:
+            pairs.append((0, ""))
+        mappings = [
+            {"bone_id": bone_id, "native_root": bone_id == 0, "exported_cluster_name": name}
+            for bone_id, name in sorted(pairs)
+        ]
+        if skeleton_bones is not None:
+            validate_native_root_mappings(mappings, skeleton_bones)
+        if root_mappings_out is not None:
+            root_mappings_out[:] = mappings
 
     payload["receipt_path"] = str(receipt_path)
     payload["source"]["path"] = str(source_path)

@@ -78,5 +78,58 @@ class StructureFreshnessTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Run Repair/export"):
             require_current_structure_contract(self.path, **self.expected)
 
+    def legacy_fixture(self):
+        self.expected['compatible_non_tree_recipe'] = {'recipe_id':'legacy','recipe_sha256':'d'*64}
+        self.contract.update(RecipeId='legacy',RecipeSha256='d'*64)
+
+    def test_verified_unchanged_non_tree_cache_keeps_legacy_identity(self):
+        self.legacy_fixture()
+        for category, ground in [('WEED',False),('BUSH',False),('NONE',False),('TREE',True)]:
+            with self.subTest(category=category,ground=ground):
+                self.document['WindResponsePresetContract']={'Preset':category};self.document['bIsGroundCover']=ground
+                result=self.check()
+                self.assertTrue(result['compatible_unchanged_non_tree_recipe'])
+                self.assertEqual(result['recipe_id'],'legacy')
+
+    def test_tree_unknown_or_wrong_legacy_hash_still_requires_repair(self):
+        self.legacy_fixture()
+        for category in ('TREE','UNKNOWN',None,[]):
+            self.document['WindResponsePresetContract']={'Preset':category}
+            with self.assertRaisesRegex(RuntimeError,'recipe mismatch'):self.check()
+        self.document['WindResponsePresetContract']={'Preset':'WEED'}
+        self.contract['RecipeSha256']='e'*64
+        with self.assertRaisesRegex(RuntimeError,'recipe mismatch'):self.check()
+
+    def test_legacy_grass_cannot_bypass_source_or_channel_validation(self):
+        self.legacy_fixture();self.document['WindResponsePresetContract']={'Preset':'WEED'}
+        self.contract['SourceDigest']='e'*64
+        with self.assertRaisesRegex(RuntimeError,'source digest'):self.check()
+        self.contract['SourceDigest']=hashlib.sha256(json.dumps(self.contract['SourceHashes'],sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        self.contract['FlutterGain']=2.
+        with self.assertRaisesRegex(RuntimeError,'unvalidated'):self.check()
+
+    def test_second_verified_non_tree_generation_preserves_both_and_rejects_tree(self):
+        self.legacy_fixture()
+        self.expected['compatible_non_tree_recipes'] = [{'recipe_id':'second','recipe_sha256':'e'*64}]
+        self.document['WindResponsePresetContract'] = {'Preset':'WEED'}
+        for identity, digest in [('legacy','d'*64),('second','e'*64)]:
+            self.contract.update(RecipeId=identity,RecipeSha256=digest)
+            self.assertTrue(self.check()['compatible_unchanged_non_tree_recipe'])
+        self.document['WindResponsePresetContract'] = {'Preset':'TREE'}
+        with self.assertRaisesRegex(RuntimeError,'recipe mismatch'):self.check()
+
+    def test_second_non_tree_generation_cannot_bypass_source_validation(self):
+        self.expected['compatible_non_tree_recipes'] = [{'recipe_id':'second','recipe_sha256':'e'*64}]
+        self.contract.update(RecipeId='second',RecipeSha256='e'*64,SourceDigest='f'*64)
+        self.document['WindResponsePresetContract'] = {'Preset':'WEED'}
+        with self.assertRaisesRegex(RuntimeError,'source digest'):self.check()
+
+    def test_empty_compatibility_does_not_authorize_missing_recipe_identity(self):
+        self.document['WindResponsePresetContract'] = {'Preset':'WEED'}
+        self.contract.pop('RecipeId')
+        self.contract.pop('RecipeSha256')
+        self.expected['compatible_non_tree_recipes'] = [{}]
+        with self.assertRaisesRegex(RuntimeError,'recipe mismatch'):self.check()
+
 
 if __name__ == "__main__": unittest.main()

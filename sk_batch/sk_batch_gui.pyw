@@ -3086,7 +3086,11 @@ class App:
                     self.log_text.insert("end", f"[{stamp}] {payload}\n")
                     self.log_text.see("end")
                     self.log_text.configure(state="disabled")
-                elif kind == "cell":
+                elif kind in ("cell", "live_status_cell"):
+                    if kind == "live_status_cell":
+                        generation, payload = payload
+                        if generation != self._scan_generation:
+                            continue
                     iid, column, value = payload
                     if iid in self.items:
                         self._set_table_cell(iid, column, value)
@@ -3105,6 +3109,8 @@ class App:
                     )
                 elif kind == "scan_done":
                     generation, result, error = payload
+                    if generation != self._scan_generation:
+                        continue
                     if error is not None:
                         self.scan_worker = None
                         self.log(f"스캔 실패: {error}")
@@ -3220,9 +3226,11 @@ class App:
             root_entry.configure(state=state)
 
     def scan(self, prepared=None, generation=None):
+        live_audit = hasattr(getattr(self, "root", None), "after")
         if prepared is None:
             self._scan_generation = getattr(self, "_scan_generation", 0) + 1
             generation = self._scan_generation
+            self._initial_live_status_generation = None
             # An explicit scan starts a new asset verification session.
             # Queue boundaries do not: the memo itself re-fingerprints all
             # inputs and live artifacts before any reuse.
@@ -3232,7 +3240,7 @@ class App:
             self.cfg["root"] = root
             save_config(self.cfg)
 
-            if hasattr(self, "root") and hasattr(self.root, "after"):
+            if live_audit:
                 self._set_scan_controls(True)
                 if hasattr(self, "progress_var"):
                     self.progress_var.set("SK SPM 스캔 중…")
@@ -3395,7 +3403,15 @@ class App:
                 if cluster_source
                 else entry.get("spm_status", "-")
             )
-            push_status = self._current_push_status_text(iid, spm)
+            if live_audit:
+                # The first poll verifies receipts after refreshing shared state.
+                # Keep saved failures visible while receipt-backed results wait.
+                push_status = (
+                    "상태 확인 대기…" if self._push_status_receipt_kind(entry)
+                    else str(entry.get("push_status") or "-")
+                )
+            else:
+                push_status = self._current_push_status_text(iid, spm)
             owner = spm.parent.parent if cluster_source else spm.parent
             owner_iid = ensure_folder_row(owner)
             parent_iid = owner_iid
@@ -3424,7 +3440,7 @@ class App:
             self.progress_var.set(
                 f"스캔 완료 · SPM {len(spms)}개"
             )
-        if hasattr(self, "root") and hasattr(self.root, "after"):
+        if live_audit:
             # Do not let ①→② start while the first live status audit is
             # unresolved. This used to leave every existing blend painted as
             # "검증 중" even though no Blender process existed.
@@ -3942,7 +3958,7 @@ class App:
         """Start a non-blocking cross-tool status refresh."""
         self._live_poll_after_id = None
         try:
-            if self._live_poll_active:
+            if self._live_poll_active or self.scan_worker is not None:
                 return
             generation = self._scan_generation
             snapshot = [
@@ -3973,13 +3989,9 @@ class App:
         error_count = 0
         try:
             with self.state_lock:
-                external_changes = refresh_state(self.state)
-            for iid in external_changes:
-                if generation == self._scan_generation and iid in self.items:
-                    self.ui_queue.put(("cell", (
-                        iid, "push_status",
-                        self._current_push_status_text(iid, self.items[iid]["spm"]),
-                    )))
+                if generation != self._scan_generation:
+                    return
+                refresh_state(self.state)
 
             def inspect_row(row):
                 legacy_snapshot = len(row) == 4
@@ -3995,14 +4007,15 @@ class App:
                         previous_signature,
                         resume_receipt,
                         resume_item,
-                ) = row
+                    ) = row
+                push_status = None
                 try:
+                    # Import/export evidence can change independently of Blender.
+                    push_status = self._current_push_status_text(iid, spm)
                     signature = self._live_status_signature(spm, texture_paths)
                     if signature == previous_signature:
-                        # Import/export evidence can change without touching
-                        # the SPM or Blend (including deleted manifests).
-                        self.ui_queue.put(("cell", (
-                            iid, "push_status", self._current_push_status_text(iid, spm),
+                        self.ui_queue.put(("live_status_cell", (
+                            generation, (iid, "push_status", push_status),
                         )))
                         # Unchanged rows need no SPM/material audit. A missing
                         # fast receipt is migrated from this saved status and
@@ -4022,7 +4035,6 @@ class App:
                         status = self._blend_status_from_assembly_state(
                             repair_state
                         )
-                    push_status = self._current_push_status_text(iid, spm)
                     resume_receipt = None
                     if (
                         isinstance(repair_state, dict)
@@ -4067,7 +4079,7 @@ class App:
                         texture_paths,
                         None,
                         f"확인 실패 · {message}",
-                        "-",
+                        push_status if push_status is not None else f"확인 실패 · {message}",
                         None,
                         message,
                     )
@@ -4113,13 +4125,13 @@ class App:
                         state_entry["live_status_error"] = row_error
                     else:
                         state_entry.pop("live_status_error", None)
-                self.ui_queue.put(("cell", (iid, "blend_status", status)))
-                self.ui_queue.put(("cell", (iid, "push_status", push_status)))
+                self.ui_queue.put(("live_status_cell", (generation, (iid, "blend_status", status))))
+                self.ui_queue.put(("live_status_cell", (generation, (iid, "push_status", push_status))))
                 if row_error:
                     audit_complete = False
                     error_count += 1
                     self.log(
-                        f"[상태 확인 실패] {Path(self.items[iid]['spm']).name}: "
+                        f"[상태 확인 실패] {Path(iid).name}: "
                         f"{row_error}"
                     )
                 changed = True
@@ -16339,20 +16351,28 @@ class App:
         )
         return contract_path
 
+    @staticmethod
+    def _push_status_receipt_kind(entry):
+        """Identify current and legacy labels that require live file evidence."""
+        saved = str(entry.get("push_status") or "")
+        kind = entry.get("push_status_kind")
+        if kind == "preflight_skip":
+            return kind
+        if kind == "imported_ok" or saved.startswith("완료"):
+            return "imported_ok"
+        if kind == "exported_pending_unreal" or saved.startswith("export 완료"):
+            return "exported_pending_unreal"
+        return None
+
     def _current_push_status_text(self, iid, spm):
         """Show current receipt validity without hashing multi-GB blend files."""
         entry = self.state.get(iid, {})
-        saved = str(entry.get("push_status") or "")
-        kind = str(entry.get("push_status_kind") or "")
+        kind = self._push_status_receipt_kind(entry)
         if kind == "preflight_skip":
             ready, reason = self._handoff_ready(spm)
             return "준비됨 ✓" if ready else f"건너뜀: {reason}"
-        success_like = kind == "imported_ok" or saved.startswith("완료")
-        export_like = kind == "exported_pending_unreal" or saved.startswith(
-            "export 완료"
-        )
-        if not (success_like or export_like):
-            return saved or "-"
+        if kind is None:
+            return str(entry.get("push_status") or "-")
 
         source_cache = entry.get("push_source_fingerprint_cache") or {}
         export_cache = entry.get("push_export_cache") or {}
@@ -16391,7 +16411,7 @@ class App:
         if not manifest_item_has_current_skeleton_root_export(manifest_item):
             return "Push 재확인 필요 — Skeleton Root export 계약 갱신"
         export_fingerprint = export_cache.get("fingerprint")
-        if success_like:
+        if kind == "imported_ok":
             if entry.get("push_import_fingerprint") != export_fingerprint:
                 return "Push 재확인 필요 — Unreal 결과 불일치"
             return "완료 (현재 최신)"

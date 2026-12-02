@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -973,17 +974,38 @@ def _node_implementation(node):
     return list(wrapper)[0] if wrapper is not None and len(wrapper) else None
 
 
+def _single_value(element, tag):
+    children = element.findall(tag)
+    return children[0].get("v") if len(children) == 1 else None
+
+
+def _producers_by_uid(graph):
+    producers = {}
+    for node in graph.findall("compNodes/compNode"):
+        uid = _single_value(node, "uid")
+        if uid:
+            # A repeated node UID cannot identify one producer.
+            producers[uid] = node if uid not in producers else None
+    return producers
+
+
+def _output_pins(node):
+    if node is None:
+        return []
+    return [_single_value(output, "uid") for output in node.findall("compOutputs/compOutput")]
+
+
 def _graph_output_source_records(graph):
     """Return the exact node/output pair feeding every graph output bridge."""
     output_meta = {}
     for output in graph.findall("graphOutputs/graphoutput"):
-        identifier = output.find("identifier")
-        uid = output.find("uid")
-        if identifier is None or uid is None:
+        identifier = _single_value(output, "identifier")
+        uid = _single_value(output, "uid")
+        if not identifier or not uid:
             continue
-        output_meta[uid.get("v")] = {
-            "identifier": identifier.get("v", ""),
-            "uid": uid.get("v"),
+        output_meta[uid] = {
+            "identifier": identifier,
+            "uid": uid,
             "usages": [
                 name.get("v", "")
                 for name in output.findall("usages/usage/name")
@@ -995,27 +1017,22 @@ def _graph_output_source_records(graph):
         implementation = _node_implementation(node)
         if implementation is None or implementation.tag != "compOutputBridge":
             continue
-        output = implementation.find("output")
-        if output is None or output.get("v") not in output_meta:
+        output = _single_value(implementation, "output")
+        if output not in output_meta:
             continue
-        connection = next((
-            row for row in node.findall("connections/connection")
-            if row.find("identifier") is not None
-            and row.find("identifier").get("v") == "inputNodeOutput"
-        ), None)
-        if connection is None:
-            connection = node.find("connections/connection")
-        ref = connection.find("connRef") if connection is not None else None
-        ref_output = connection.find("connRefOutput") if connection is not None else None
-        output_meta[output.get("v")]["bridges"].append({
+        edges = node.findall("connections/connection")
+        connection = edges[0] if len(edges) == 1 else None
+        if connection is not None and _single_value(connection, "identifier") != "inputNodeOutput":
+            connection = None
+        output_meta[output]["bridges"].append({
             "node": node,
             "connection": connection,
-            "conn_ref": ref.get("v") if ref is not None else "",
-            "conn_ref_output": ref_output.get("v") if ref_output is not None else "",
+            "conn_ref": _single_value(connection, "connRef") if connection is not None else None,
+            "conn_ref_output": _single_value(connection, "connRefOutput") if connection is not None else None,
         })
     records = []
     for record in output_meta.values():
-        bridge = record["bridges"][0] if record["bridges"] else {}
+        bridge = record["bridges"][0] if len(record["bridges"]) == 1 else {}
         records.append({
             **record,
             "conn_ref": bridge.get("conn_ref", ""),
@@ -1080,30 +1097,28 @@ def _color_merge_alpha_source(graph, records):
 def _rgba_merge_channel_sources(graph, record):
     if not record:
         return {}
-    nodes = {
-        _node_uid(node): node for node in graph.iter("compNode")
-        if _node_uid(node)
-    }
+    nodes = _producers_by_uid(graph)
     source = nodes.get(record["conn_ref"])
     implementation = _node_implementation(source) if source is not None else None
     path = implementation.find("path") if implementation is not None \
         and implementation.tag == "compInstance" else None
-    if path is None or "rgbamerge" not in _semantic_key(path.get("v", "")):
+    package = path.get("v", "").partition("?")[0] if path is not None else ""
+    if _semantic_key(package.rsplit("/", 1)[-1]) != "rgbamerge":
         return {}
     result = {}
     for connection in source.findall("connections/connection"):
-        identifier = connection.find("identifier")
-        ref = connection.find("connRef")
-        ref_output = connection.find("connRefOutput")
-        channel = _semantic_key(identifier.get("v")) if identifier is not None else ""
-        if channel and ref is not None and ref_output is not None \
-                and ref.get("v") and ref_output.get("v"):
-            result[channel] = {
-                "identifier": f"{record['identifier']}.{channel.upper()}",
-                "conn_ref": ref.get("v"),
-                "conn_ref_output": ref_output.get("v"),
-                "source_kind": "packed_output_channel",
-            }
+        channel = _semantic_key(_single_value(connection, "identifier"))
+        ref = _single_value(connection, "connRef")
+        pin = _single_value(connection, "connRefOutput")
+        if (channel not in {"r", "g", "b", "a"} or channel in result
+                or not pin or _output_pins(nodes.get(ref)).count(pin) != 1):
+            return {}
+        result[channel] = {
+            "identifier": f"{record['identifier']}.{channel.upper()}",
+            "conn_ref": ref,
+            "conn_ref_output": pin,
+            "source_kind": "packed_output_channel",
+        }
     return result
 
 
@@ -1131,29 +1146,14 @@ def _unique_height_to_normal_source(graph):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def _procedural_cluster_input_sources(graph, ignore_cluster_outputs=False):
+def _procedural_cluster_input_sources(graph, existing_sources):
     records = _graph_output_source_records(graph)
-    clusters = _cluster_nodes(graph)
-    cluster_uids = {_node_uid(node) for node in clusters}
+    cluster_uids = {_node_uid(node) for node in _cluster_nodes(graph)}
     raw_records = [
         record for record in records
-        if not ignore_cluster_outputs or record["conn_ref"] not in cluster_uids
+        if record["conn_ref"] not in cluster_uids
     ]
-    sources = {}
-    if ignore_cluster_outputs and len(clusters) == 1:
-        for connection in clusters[0].findall("connections/connection"):
-            identifier = connection.find("identifier")
-            ref = connection.find("connRef")
-            ref_output = connection.find("connRefOutput")
-            slot = identifier.get("v", "") if identifier is not None else ""
-            if slot in SLOT_ORDER and ref is not None and ref_output is not None \
-                    and ref.get("v") and ref_output.get("v"):
-                sources[slot] = {
-                    "identifier": f"existing Cluster input {slot}",
-                    "conn_ref": ref.get("v"),
-                    "conn_ref_output": ref_output.get("v"),
-                    "source_kind": "existing_cluster_input",
-                }
+    sources = dict(existing_sources)
     for slot, aliases in PROCEDURAL_OUTPUT_ALIASES.items():
         record = _select_output_source(raw_records, aliases)
         if record and slot not in sources:
@@ -1163,7 +1163,7 @@ def _procedural_cluster_input_sources(graph, ignore_cluster_outputs=False):
                 "conn_ref_output": record["conn_ref_output"],
                 "source_kind": "graph_output",
             }
-    if "Base_Color" not in sources and ignore_cluster_outputs:
+    if "Base_Color" not in sources and cluster_uids:
         color = _select_output_source(raw_records, ("color",))
         if color:
             sources["Base_Color"] = {
@@ -1172,7 +1172,7 @@ def _procedural_cluster_input_sources(graph, ignore_cluster_outputs=False):
                 "conn_ref_output": color["conn_ref_output"],
                 "source_kind": "legacy_color_output",
             }
-    if ignore_cluster_outputs:
+    if cluster_uids:
         extra = _select_output_source(raw_records, ("extra",))
         channels = _rgba_merge_channel_sources(graph, extra)
         for slot, channel in (
@@ -1193,6 +1193,40 @@ def _procedural_cluster_input_sources(graph, ignore_cluster_outputs=False):
     return sources
 
 
+def _invalid_cluster_inputs(graph):
+    clusters = _cluster_nodes(graph)
+    if not clusters:
+        return []
+    producers = _producers_by_uid(graph)
+
+    invalid = set()
+    for cluster in clusters:
+        seen = set()
+        for connection in cluster.findall("connections/connection"):
+            identifiers = connection.findall("identifier")
+            name = identifiers[0].get("v") if len(identifiers) == 1 else None
+            refs = connection.findall("connRef")
+            if not name or name in seen or len(refs) != 1 or not refs[0].get("v"):
+                invalid.add(name or "<missing identifier>")
+                continue
+            seen.add(name)
+            if name not in SLOT_ORDER:
+                continue
+            source = producers.get(refs[0].get("v"))
+            outputs = _output_pins(source) if source is not cluster else []
+            pins = connection.findall("connRefOutput")
+            # Designer can omit a single output's UID. An explicit UID is
+            # scoped to this producer, even if it also occurs on another node.
+            if pins:
+                pin = pins[0].get("v")
+                valid = len(pins) == 1 and bool(pin) and outputs.count(pin) == 1
+            else:
+                valid = len(outputs) == 1 and bool(outputs[0])
+            if not valid:
+                invalid.add(name)
+    return sorted(invalid)
+
+
 def _graph_connection_integrity(graph):
     known_uids = {uid.get("v") for uid in graph.iter("uid") if uid.get("v")}
     unresolved_refs = []
@@ -1205,10 +1239,12 @@ def _graph_connection_integrity(graph):
         if ref_output is not None and ref_output.get("v") \
                 and ref_output.get("v") not in known_uids:
             unresolved_outputs.append(ref_output.get("v"))
+    invalid_inputs = _invalid_cluster_inputs(graph)
     return {
-        "valid": not unresolved_refs and not unresolved_outputs,
+        "valid": not (unresolved_refs or unresolved_outputs or invalid_inputs),
         "unresolved_conn_refs": sorted(set(unresolved_refs)),
         "unresolved_conn_ref_outputs": sorted(set(unresolved_outputs)),
+        "invalid_cluster_inputs": invalid_inputs,
     }
 
 
@@ -1223,39 +1259,89 @@ def _cluster_output_uid_map(cluster_node):
     implementation = _node_implementation(cluster_node)
     if implementation is None:
         return {}
-    result = {}
-    for bridging in implementation.findall("outputBridgings/outputBridging"):
-        uid = bridging.find("uid")
-        identifier = bridging.find("identifier")
-        if uid is not None and identifier is not None:
-            result[_semantic_key(identifier.get("v"))] = uid.get("v")
-    return result
+    outputs = Counter(_output_pins(cluster_node))
+    bindings = [
+        (_semantic_key(_single_value(row, "identifier")), _single_value(row, "uid"))
+        for row in implementation.findall("outputBridgings/outputBridging")
+    ]
+    names = Counter(name for name, uid in bindings)
+    pins = Counter(uid for name, uid in bindings)
+    return {name: uid for name, uid in bindings
+            if name and uid and names[name] == pins[uid] == outputs[uid] == 1}
+
+
+def _has_legacy_packed_outputs(graph, records, cluster_uid, cluster_pins, routed):
+    """Recognize raw color/Extra with their numbered, Cluster-owned counterparts."""
+    by_name = {record["identifier"].lower(): record for record in records}
+    producers = _producers_by_uid(graph)
+    for role in ("color", "extra"):
+        raw = by_name.get(role)
+        if not raw or not raw["conn_ref_output"] or raw["conn_ref"] == cluster_uid:
+            return False
+        if _output_pins(producers.get(raw["conn_ref"])).count(raw["conn_ref_output"]) != 1:
+            return False
+        numbered = [record for record in records
+                    if re.fullmatch(rf"{role}_\d+", record["identifier"], re.IGNORECASE)]
+        if len(numbered) != 1 or not cluster_pins.get(role):
+            return False
+        if (numbered[0]["conn_ref"], numbered[0]["conn_ref_output"]) != (
+                cluster_uid, cluster_pins[role]):
+            return False
+    for name in by_name:
+        key = _semantic_key(name)
+        if key in routed and key not in ("color", "extra") and not routed[key]:
+            return False
+    # A Cluster feeding procedural nodes is not the terminal packed wrapper.
+    for node in graph.findall("compNodes/compNode"):
+        if node.find("compImplementation/compOutputBridge") is None and any(
+                ref.get("v") == cluster_uid for ref in node.findall("connections/connection/connRef")):
+            return False
+    channels = _rgba_merge_channel_sources(graph, by_name["extra"])
+    return {"r", "g", "b"}.issubset(channels)
 
 
 def _graph_cluster_normalization_state(graph):
     integrity = _graph_connection_integrity(graph)
     clusters = _cluster_nodes(graph)
     records = _graph_output_source_records(graph)
-    by_identifier = {
-        _semantic_key(record["identifier"]): record
-        for record in records
-    }
+    standard_records = [record for record in records
+                        if _semantic_key(record["identifier"]) in CLUSTER_GRAPH_OUTPUTS]
+    by_identifier = {_semantic_key(record["identifier"]): record for record in standard_records}
+    output_uids = {record["uid"] for record in records}
+    unique_outputs = (
+        len(records) == len(graph.findall("graphOutputs/graphoutput"))
+        and len(standard_records) == len(by_identifier)
+        and len({record["identifier"] for record in records}) == len(records)
+        and all(_single_value(bridge, "output") in output_uids for bridge in
+                graph.findall("compNodes/compNode/compImplementation/compOutputBridge"))
+        and all(_single_value(row, "output") in output_uids
+                for row in graph.findall("root/rootOutputs/rootOutput"))
+    )
     normalized_outputs = {role: False for role in RENDER_MAPS}
     cluster_inputs = {}
     inputs_are_direct_bitmaps = False
     has_nonbitmap_inputs = False
     standard_outputs_through_cluster = {name: False for name in CLUSTER_GRAPH_OUTPUTS}
+    present_standard_outputs_through_cluster = False
+    legacy_packed_outputs = False
     if len(clusters) == 1:
         cluster = clusters[0]
         cluster_uid = _node_uid(cluster)
-        output_uids = _cluster_output_uid_map(cluster)
+        cluster_pins = _cluster_output_uid_map(cluster)
+        unique_cluster_uid = cluster_uid and sum(
+            _node_uid(node) == cluster_uid for node in graph.findall("compNodes/compNode")) == 1
         for identifier in CLUSTER_GRAPH_OUTPUTS:
             record = by_identifier.get(_semantic_key(identifier))
-            expected = output_uids.get(_semantic_key(identifier))
+            expected = cluster_pins.get(_semantic_key(identifier))
             standard_outputs_through_cluster[identifier] = bool(
-                record and expected and record["conn_ref"] == cluster_uid
-                and record["conn_ref_output"] == expected
+                unique_outputs and unique_cluster_uid and record and expected
+                and record["conn_ref"] == cluster_uid and record["conn_ref_output"] == expected
             )
+        present_standard_outputs_through_cluster = bool(by_identifier) and all(
+            standard_outputs_through_cluster[name] for name in by_identifier)
+        if unique_outputs and unique_cluster_uid and not present_standard_outputs_through_cluster:
+            legacy_packed_outputs = _has_legacy_packed_outputs(
+                graph, records, cluster_uid, cluster_pins, standard_outputs_through_cluster)
         normalized_outputs = {
             role: standard_outputs_through_cluster[role]
             for role in RENDER_MAPS
@@ -1313,6 +1399,8 @@ def _graph_cluster_normalization_state(graph):
         "canonical_output_identifiers": canonical_output_identifiers,
         "normalized_outputs": normalized_outputs,
         "standard_outputs_through_cluster": standard_outputs_through_cluster,
+        "present_standard_outputs_through_cluster": present_standard_outputs_through_cluster,
+        "legacy_packed_outputs": legacy_packed_outputs,
         "cluster_inputs": cluster_inputs,
         "integrity": integrity,
         "outputs": [record["identifier"] for record in records],
@@ -2426,11 +2514,23 @@ def _rebind_cluster_dependency_for_isolated_cook(root, cfg):
             filename.set("v", configured)
 
 
-def _ensure_cluster_dependency(root, sbs_path, cfg, used_uids):
-    uid = _find_dependency_uid(
-        root, lambda fn: fn.split("/")[-1].lower() == "cluster_system_01.sbsar")
-    if uid:
-        return uid
+def _ensure_cluster_dependency(root, sbs_path, cfg, used_uids, instance_path=None):
+    cluster_uids = []
+    for dep in root.iter("dependency"):
+        filename = dep.find("filename")
+        uid = _node_uid(dep)
+        if filename is not None and uid:
+            basename = filename.get("v", "").replace("\\", "/").rsplit("/", 1)[-1]
+            if basename.lower() == "cluster_system_01.sbsar":
+                cluster_uids.append(uid)
+    if instance_path is not None:
+        for uid in cluster_uids:
+            if instance_path.casefold() == f"pkg:///cluster_system_01?dependency={uid}":
+                return uid
+        if len(cluster_uids) > 1:
+            raise RuntimeError("ambiguous Cluster_System_01 package dependency")
+    if cluster_uids:
+        return cluster_uids[0]
     deps = root.find("dependencies")
     if deps is None:
         raise RuntimeError("dependencies 요소가 없음")
@@ -2762,37 +2862,10 @@ def _enable_normalized_graph_exports(graph):
                 graph, f"{mode}/outputsColorspace/{identifier}", "Raw")
 
 
-def _canonicalize_standard_output_identifiers(graph):
+def _remove_legacy_packed_duplicates(graph):
     records = _graph_output_source_records(graph)
-    changed = []
-    for identifier in CLUSTER_GRAPH_OUTPUTS:
-        matching = [
-            record for record in records
-            if _semantic_key(record["identifier"]) == _semantic_key(identifier)
-        ]
-        if len(matching) == 1 and matching[0]["identifier"] != identifier:
-            matching[0]["graph_output"].find("identifier").set("v", identifier)
-            changed.append((matching[0]["identifier"], identifier))
-    return changed
-
-
-def _remove_numbered_cluster_output_duplicates(graph, cluster_uid):
-    records = _graph_output_source_records(graph)
-    exact = {_semantic_key(record["identifier"]) for record in records}
-    removable = []
-    for record in records:
-        match = re.match(r"^(.*)_\d+$", record["identifier"], re.IGNORECASE)
-        if not match:
-            continue
-        base = _semantic_key(match.group(1))
-        if base not in {_semantic_key(name) for name in CLUSTER_GRAPH_OUTPUTS} \
-                or base not in exact:
-            continue
-        if record["bridges"] and all(
-                bridge["conn_ref"] == cluster_uid for bridge in record["bridges"]):
-            removable.append(record)
-    if not removable:
-        return []
+    removable = [record for record in records
+                 if re.fullmatch(r"(color|extra)_\d+", record["identifier"], re.IGNORECASE)]
     comp_nodes = graph.find("compNodes")
     graph_outputs = graph.find("graphOutputs")
     root_outputs = graph.find("root/rootOutputs")
@@ -2824,54 +2897,44 @@ def _normalize_graph_in_tree(root, graph, sbs_path, normal_opengl,
             "neutral_slots": [],
             "input_sources": {},
         }
-    if before["outputs_routed_through_cluster"]:
-        cluster_uid = _ensure_cluster_dependency(root, sbs_path, cfg, used_uids)
-        cluster_node = _cluster_nodes(graph)[0]
-        cluster_instance = _node_implementation(cluster_node)
-        cluster_instance.find("path").set(
-            "v", f"pkg:///Cluster_System_01?dependency={cluster_uid}")
-        renamed_outputs = _canonicalize_standard_output_identifiers(graph)
-        _set_cluster_parameters(cluster_node, normal_opengl)
-        _enable_normalized_graph_exports(graph)
-        if not _graph_cluster_normalization_state(graph)["fully_normalized"]:
-            raise RuntimeError(f"{graph_name}: failed to canonicalize Cluster outputs")
-        return graph, {
-            "graph": graph_name,
-            "changed": True,
-            "repaired_from": None,
-            "neutral_slots": [],
-            "added_resources": [],
-            "removed_duplicate_outputs": [],
-            "renamed_outputs": renamed_outputs,
-            "input_sources": {},
-        }
     if before["cluster_count"] > 1:
         raise RuntimeError(
             f"{graph_name}: multiple Cluster_System wrappers; refusing to guess")
 
     repaired_from = None
-    if not before["integrity"]["valid"]:
+    integrity = before["integrity"]
+    if not integrity["valid"]:
+        if not (integrity["unresolved_conn_refs"] or integrity["unresolved_conn_ref_outputs"]):
+            raise RuntimeError(
+                f"{graph_name}: invalid Cluster inputs {integrity['invalid_cluster_inputs']}")
         graph, repaired_from = _replace_broken_graph_from_authoring(
             root, graph, used_uids)
         if repaired_from is None:
             raise RuntimeError(
                 f"{graph_name}: unresolved graph references and no intact authoring source "
-                f"({len(before['integrity']['unresolved_conn_refs'])} connRef, "
-                f"{len(before['integrity']['unresolved_conn_ref_outputs'])} connRefOutput)")
+                f"({len(integrity['unresolved_conn_refs'])} connRef, "
+                f"{len(integrity['unresolved_conn_ref_outputs'])} connRefOutput)")
         graph_name = graph.find("identifier").get("v")
 
-    repaired_state = _graph_cluster_normalization_state(graph)
-    if repaired_from and repaired_state["outputs_routed_through_cluster"]:
-        cluster_uid = _ensure_cluster_dependency(root, sbs_path, cfg, used_uids)
+    repaired_state = _graph_cluster_normalization_state(graph) if repaired_from else before
+    existing_inputs = repaired_state["cluster_inputs"]
+    existing_sources = {
+        slot: {
+            "identifier": f"existing Cluster input {slot}",
+            "source_kind": "existing_cluster_input",
+        }
+        for slot in existing_inputs if slot in SLOT_ORDER
+    }
+    if repaired_state["present_standard_outputs_through_cluster"]:
+        # Every present standard output already uses this instance. Its empty
+        # inputs carry authored defaults, even when only one output is exposed.
         cluster_node = _cluster_nodes(graph)[0]
-        cluster_instance = _node_implementation(cluster_node)
-        cluster_instance.find("path").set(
-            "v", f"pkg:///Cluster_System_01?dependency={cluster_uid}")
-        renamed_outputs = _canonicalize_standard_output_identifiers(graph)
-        _set_cluster_parameters(cluster_node, normal_opengl)
-        _enable_normalized_graph_exports(graph)
-        if not _graph_cluster_normalization_state(graph)["fully_normalized"]:
-            raise RuntimeError(f"{graph_name}: repaired Cluster output verification failed")
+        path = _node_implementation(cluster_node).find("path")
+        uid = _ensure_cluster_dependency(root, sbs_path, cfg, used_uids, path.get("v"))
+        target = f"pkg:///Cluster_System_01?dependency={uid}"
+        if path.get("v", "").casefold() != target.casefold():
+            path.set("v", target)
+        renamed = _route_standard_cluster_outputs(graph, cluster_node, used_uids, template)
         return graph, {
             "graph": graph_name,
             "changed": True,
@@ -2879,38 +2942,25 @@ def _normalize_graph_in_tree(root, graph, sbs_path, normal_opengl,
             "neutral_slots": [],
             "added_resources": [],
             "removed_duplicate_outputs": [],
-            "renamed_outputs": renamed_outputs,
-            "input_sources": {
-                slot: {
-                    "identifier": f"preserved authoring Cluster input {slot}",
-                    "source_kind": "existing_cluster_input",
-                }
-                for slot in repaired_state["cluster_inputs"]
-            },
+            "renamed_outputs": renamed,
+            "input_sources": existing_sources,
         }
 
-    sources = _procedural_cluster_input_sources(
-        graph, ignore_cluster_outputs=bool(repaired_state["cluster_count"]))
+    if repaired_state["cluster_count"] and not repaired_state["legacy_packed_outputs"]:
+        raise RuntimeError(f"{graph_name}: ambiguous Cluster output wiring")
+    sources = _procedural_cluster_input_sources(graph, existing_sources)
     missing_required = [slot for slot in REQUIRED_PROCEDURAL_SLOTS if slot not in sources]
     if missing_required:
         raise RuntimeError(
             f"{graph_name}: missing final authoring outputs for {missing_required}")
 
-    cluster_uid = _ensure_cluster_dependency(root, sbs_path, cfg, used_uids)
     himself_uid = _find_dependency_uid(root, lambda filename: filename == "?himself")
     if not himself_uid:
         raise RuntimeError(f"{graph_name}: package has no ?himself dependency")
 
     comp_nodes = graph.find("compNodes")
-    graph_outputs = graph.find("graphOutputs")
-    if comp_nodes is None or graph_outputs is None:
-        raise RuntimeError(f"{graph_name}: missing compNodes or graphOutputs")
-    root_element = graph.find("root")
-    if root_element is None:
-        root_element = ET.SubElement(graph, "root")
-    root_outputs = root_element.find("rootOutputs")
-    if root_outputs is None:
-        root_outputs = ET.SubElement(root_element, "rootOutputs")
+    if comp_nodes is None:
+        raise RuntimeError(f"{graph_name}: missing compNodes")
 
     existing_clusters = _cluster_nodes(graph)
     cluster_is_new = not existing_clusters
@@ -2920,16 +2970,17 @@ def _normalize_graph_in_tree(root, graph, sbs_path, normal_opengl,
     else:
         cluster_node = existing_clusters[0]
     cluster_instance = _node_implementation(cluster_node)
-    cluster_instance.find("path").set(
-        "v", f"pkg:///Cluster_System_01?dependency={cluster_uid}")
+    path = cluster_instance.find("path")
+    cluster_uid = _ensure_cluster_dependency(
+        root, sbs_path, cfg, used_uids, None if cluster_is_new else path.get("v"))
+    path.set("v", f"pkg:///Cluster_System_01?dependency={cluster_uid}")
     _set_cluster_parameters(cluster_node, normal_opengl)
-    removed_duplicate_outputs = _remove_numbered_cluster_output_duplicates(
-        graph, _node_uid(cluster_node))
     connections = cluster_node.find("connections")
     if connections is None:
         connections = ET.SubElement(cluster_node, "connections")
-    for connection in list(connections):
-        connections.remove(connection)
+    if cluster_is_new:
+        # The template is wired to its own bitmap nodes.
+        del connections[:]
 
     right_edge = _graph_right_edge(graph)
     if cluster_is_new:
@@ -2971,10 +3022,11 @@ def _normalize_graph_in_tree(root, graph, sbs_path, normal_opengl,
                 "conn_ref_output": output.get("v") if output is not None else "",
                 "source_kind": "neutral",
             }
-        connection = ET.SubElement(connections, "connection")
-        ET.SubElement(connection, "identifier").set("v", slot)
-        ET.SubElement(connection, "connRef").set("v", source["conn_ref"])
-        ET.SubElement(connection, "connRefOutput").set("v", source["conn_ref_output"])
+        if slot not in existing_inputs:
+            connection = ET.SubElement(connections, "connection")
+            ET.SubElement(connection, "identifier").set("v", slot)
+            ET.SubElement(connection, "connRef").set("v", source["conn_ref"])
+            ET.SubElement(connection, "connRefOutput").set("v", source["conn_ref_output"])
         input_sources[slot] = {
             "identifier": source["identifier"],
             "source_kind": source["source_kind"],
@@ -2982,9 +3034,37 @@ def _normalize_graph_in_tree(root, graph, sbs_path, normal_opengl,
     if cluster_is_new:
         comp_nodes.append(cluster_node)
 
+    removed_duplicate_outputs = (
+        _remove_legacy_packed_duplicates(graph) if repaired_state["legacy_packed_outputs"] else [])
+    _route_standard_cluster_outputs(graph, cluster_node, used_uids, template)
+    return graph, {
+        "graph": graph_name,
+        "changed": True,
+        "repaired_from": repaired_from,
+        "neutral_slots": neutral_slots,
+        "added_resources": added_resources,
+        "removed_duplicate_outputs": removed_duplicate_outputs,
+        "input_sources": input_sources,
+    }
+
+
+def _route_standard_cluster_outputs(graph, cluster_node, used_uids, template):
+    graph_name = graph.find("identifier").get("v")
+    comp_nodes = graph.find("compNodes")
+    graph_outputs = graph.find("graphOutputs")
+    if comp_nodes is None or graph_outputs is None:
+        raise RuntimeError(f"{graph_name}: missing compNodes or graphOutputs")
+    root_element = graph.find("root")
+    if root_element is None:
+        root_element = ET.SubElement(graph, "root")
+    root_outputs = root_element.find("rootOutputs")
+    if root_outputs is None:
+        root_outputs = ET.SubElement(root_element, "rootOutputs")
+
     cluster_node_uid = _node_uid(cluster_node)
     cluster_outputs = _cluster_output_uid_map(cluster_node)
     records = _graph_output_source_records(graph)
+    renamed = []
     for identifier in CLUSTER_GRAPH_OUTPUTS:
         key = _semantic_key(identifier)
         matching = [record for record in records if _semantic_key(record["identifier"]) == key]
@@ -2995,12 +3075,16 @@ def _normalize_graph_in_tree(root, graph, sbs_path, normal_opengl,
             raise RuntimeError(f"normalization template has no Cluster output {identifier}")
         if matching:
             record = matching[0]
-            record["graph_output"].find("identifier").set("v", identifier)
+            if record["identifier"] != identifier:
+                renamed.append((record["identifier"], identifier))
+                record["graph_output"].find("identifier").set("v", identifier)
             if not record["bridges"]:
                 raise RuntimeError(f"{graph_name}: graph output has no bridge: {identifier}")
             for bridge in record["bridges"]:
-                _set_output_bridge_source(
-                    bridge["node"], cluster_node_uid, cluster_output_uid)
+                if (bridge["conn_ref"] == cluster_node_uid
+                        and bridge["conn_ref_output"] == cluster_output_uid):
+                    continue
+                _set_output_bridge_source(bridge["node"], cluster_node_uid, cluster_output_uid)
             graph_output_uid = record["uid"]
         else:
             template_output = template["graph_outputs"].get(key)
@@ -3040,15 +3124,7 @@ def _normalize_graph_in_tree(root, graph, sbs_path, normal_opengl,
     if not after["fully_normalized"] or not all(
             after["standard_outputs_through_cluster"].values()):
         raise RuntimeError(f"{graph_name}: Cluster_System normalization verification failed")
-    return graph, {
-        "graph": graph_name,
-        "changed": True,
-        "repaired_from": repaired_from,
-        "neutral_slots": neutral_slots,
-        "added_resources": added_resources,
-        "removed_duplicate_outputs": removed_duplicate_outputs,
-        "input_sources": input_sources,
-    }
+    return renamed
 
 
 def normalize_graphs_through_cluster(sbs_path, graph_names, normal_opengl=True, cfg=None):

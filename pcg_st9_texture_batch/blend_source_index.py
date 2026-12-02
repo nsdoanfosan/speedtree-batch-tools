@@ -281,3 +281,13 @@ def lookup_blend_source_images(blend_path, persisted_entries) -> frozenset[str]:
             + str(blend_path)
         )
     return result
+
+
+# A lookup through either entry point must see the audit's active session.
+if __name__ == "blend_source_index":
+    from _audit_imports import publish_audit_module
+elif __name__ == "pcg_st9_texture_batch.blend_source_index":
+    from ._audit_imports import publish_audit_module
+
+if __name__ in {"blend_source_index", "pcg_st9_texture_batch.blend_source_index"}:
+    publish_audit_module("blend_source_index", __name__)

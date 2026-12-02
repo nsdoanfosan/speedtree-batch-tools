@@ -110,12 +110,14 @@ def run_benchmark(
             sync_file_count=sync_file_count,
             spm_count=spm_count,
         )
+        # Tab selection loads the GUI before the audit. Pre-importing the
+        # worker here would hide its source-manifest and module startup cost.
+        gui, gui_module_load = _measure(_load_gui)
         import pcg_texture_audit as audit
         import pcg_board_snapshot as board
         import pcg_startup_latency as latency
         import unreal_texture_sync as sync
 
-        gui = _load_gui()
         sync.REPORT_DIR = reports
         cfg = {
             "tree_root": str(tree),
@@ -274,6 +276,10 @@ def run_benchmark(
                 latency.USABLE_READY_ACCEPTANCE_CAP_SECONDS
             ),
             "cold": {
+                "gui_module_load": round(gui_module_load, 6),
+                "total_including_gui_module_load": round(
+                    gui_module_load + cold_total, 6,
+                ),
                 "cached_board_paint": round(cached_board_paint, 6),
                 "primary_live_audit": round(cold_primary, 6),
                 "global_sbs_discovery": round(cold_global_sbs, 6),

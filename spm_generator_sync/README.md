@@ -113,11 +113,11 @@ Base에서 자식에만 있는 구조는 적용 시 삭제합니다. 자식 구�
      구분할 수 있습니다.
 7. 보드 전체의 확정된 연결을 한 번에 처리하려면
    `연결 전체 동기화 + Cluster 갱신`을 사용합니다.
-   - Base 매핑이 확인된 `마스터 → 자식` 그룹을 먼저 동기화한 뒤, 관계가 정확히 `ON`인
+   - 계보에 등록된 `마스터 → 자식` 그룹을 먼저 동기화한 뒤, 관계가 정확히 `ON`인
      Cluster만 현재 연결 대상에 재적용합니다.
-   - 독립·미지정 SPM과 `OFF`·`PARTIAL` Cluster는 변경하지 않습니다. Base 매핑 미확정이나
-     크기 폭증 위험 자식도 제외 사유로 남깁니다.
-   - 한 그룹 또는 Cluster가 실패해도 나머지는 계속 처리하며, 실행별 결과는
+   - 독립·미지정 SPM과 `OFF`·`PARTIAL` Cluster는 연결 실행 범위에서 제외합니다.
+     크기 폭증 위험으로 건너뛴 자식은 보고서에 사유를 남깁니다.
+   - 한 그룹 또는 Cluster가 실패하면 다음 단위 실행 전에 멈추며, 실행별 결과는
      `spm_generator_sync/reports/connected_sync_cluster_refresh_*.json`에 기록합니다.
    - 다른 작업이 진행 중이면 기존 FIFO 대기열에 들어갑니다. 실제 차례가 시작될 때 계보
      manifest와 Cluster registry를 다시 읽으므로, 앞 작업에서 OFF가 된 관계를 오래된
@@ -126,11 +126,14 @@ Base에서 자식에만 있는 구조는 적용 시 삭제합니다. 자식 구�
      원자적으로 checkpoint됩니다. `run_id`, queue 소유권, 순서가 고정된 `unit_id`,
      성공/실패/실행 중 상태, SHA-256 dependency identity, 실패 분류와 bounded retry 시도를
      보존합니다. checkpoint가 실패하면 다음 mutation은 시작하지 않습니다.
-   - 일부만 실패하면 UI와 공용 FIFO receipt 모두 `partial`을 `failed`와 구분해 표시합니다.
+   - 새 실행은 앞선 단위가 성공했더라도 단위 실패가 있으면 `failed`로 끝납니다.
+     이전 버전의 `partial` 보고서도 읽을 수 있습니다.
      receipt에는 Generator/Cluster 성공·실패 수와 정확한 보고서 path/SHA-256/size가 남습니다.
-   - `연결 실패 단위만 재시도`는 임의의 reports 폴더 파일이 아니라 terminal 공용 FIFO
-     receipt가 정확한 path/SHA-256/size로 봉인한 v2 partial 보고서만 읽고 현재 보드를 다시
-     스캔합니다. 전체 단위 순서, 설정/도구/코드, SPM/blend/registry, Atlas
+   - `연결 실패 단위만 재시도`는 현재 보드의 마지막 연결 실행에서 공용 FIFO가
+     path/SHA-256/size로 확인한 v2 `failed` 또는 `partial` 보고서를 사용합니다.
+     자기 차례에 같은 보고서가 최신인지 확인하고 현재 보드를 다시 스캔합니다.
+     재시도 도중 멈추면 아직 손대지 않은 실패 단위의 기록을 보존합니다.
+     전체 단위 순서, 설정/도구/코드, SPM/blend/registry, Atlas
      target/scope/global receipt, normalization receipt, isolated-source cache 및 생성물 디렉터리
      inventory와 Blender가 실제 로드한 `atlas_leaf_mesh_builder`/
      `speedtree_cluster_normalizer` add-on code manifest가 모두 같을 때만 실패 단위를 선택합니다.

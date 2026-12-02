@@ -1,26 +1,37 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import random
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 
 SK_BATCH = Path(__file__).resolve().parents[1]
 if str(SK_BATCH) not in sys.path:
     sys.path.insert(0, str(SK_BATCH))
 
+import cluster_assembly_builder as builder  # noqa: E402
+from cluster_assembly_builder import (  # noqa: E402
+    ClusterAssemblyBuildError,
+    _exact_native_attachment_influences,
+    make_skeleton_snapshot,
+)
 from speedtree_native_receipt import (  # noqa: E402
     NativeReceiptError,
+    NativeReceiptFingerprintMismatch,
     _native_runtime_owner_key,
     build_exact_native_receipt_index,
     exact_generated_instance,
     load_native_export_receipt,
     native_position_to_blender_world,
     native_tangent_to_blender_world,
+    validate_native_root_mappings,
 )
 
 
@@ -134,14 +145,27 @@ def _exact_outcome(function):
         return "error", str(exc)
 
 
+def _influence(bone_id, cluster_name="CapturedChild", **fields):
+    return {
+        "bone_id": bone_id,
+        "mapping_node": "start",
+        "exported_cluster_name": cluster_name,
+        "weight": 1.0,
+        **fields,
+    }
+
+
 class NativeSpeedTreeReceiptTests(unittest.TestCase):
-    def _write(self, root):
-        spm = root / "tree.spm"
+    def _write(
+        self, root, *, stem="tree", child_bone_id=7, schema_version=5,
+        omit_instance_fields=(), **instance_fields,
+    ):
+        spm = root / f"{stem}.spm"
         spm.write_bytes(b"runtime source")
         stat = spm.stat()
         guid = base64.b64encode(bytes(range(16))).decode("ascii")
         payload = {
-            "schema_version": 5,
+            "schema_version": schema_version,
             "kind": "speedtree_native_export_receipt",
             "status": "ready",
             "identity_policy": (
@@ -166,20 +190,20 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
             "geometry_count": 1,
             "geometries": [{"ordinal": 0, "vertex_count": 8}],
             "bones": [{
-                "id": 7,
+                "id": child_bone_id,
                 "parent_id": 0,
                 "start_native": [1.0, 2.0, 3.0],
                 "end_native": [4.0, 5.0, 6.0],
             }],
             "generated_instances": [{
                 "geometry_ordinal": 0,
-                "source_bone_id": 7,
+                "source_bone_id": child_bone_id,
                 "node_guid": guid,
                 "authored_position_native": [1.0, 2.0, 3.0],
                 "authored_tangent_native_unit": [0.0, 1.0, 0.0],
                 "vertex_ranges": [[2, 5]],
                 "authored_position_influences": [{
-                    "bone_id": 7,
+                    "bone_id": child_bone_id,
                     "mapping_node": "start",
                     "exported_cluster_name": "CapturedNode",
                     "native_root": False,
@@ -187,9 +211,27 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
                 }],
             }],
         }
-        receipt = root / "tree.speedtree_native_receipt.json"
+        if schema_version == 2:
+            del payload["identity_policy"]
+            payload["coordinate_contract"]["blender_xyz_from_native_xyz"] = [
+                "x*0.3048", "z*0.3048", "-y*0.3048",
+            ]
+        elif schema_version == 3:
+            payload["identity_policy"] = "modeler_parsed_runtime_and_fbx_serializer_records_v3"
+        instance = payload["generated_instances"][0]
+        if schema_version in (2, 3):
+            del instance["authored_tangent_native_unit"]
+        instance.update(instance_fields)
+        for field in omit_instance_fields:
+            del instance[field]
+        receipt = root / f"{stem}.speedtree_native_receipt.json"
         receipt.write_text(json.dumps(payload), encoding="utf-8")
         return spm, receipt
+
+    def _load_case(self, **fields):
+        with tempfile.TemporaryDirectory() as temporary:
+            spm, path = self._write(Path(temporary), **fields)
+            return load_native_export_receipt(path, source_spm=spm)
 
     def test_loads_current_native_runtime_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -238,6 +280,234 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
             loaded = load_native_export_receipt(receipt_path, source_spm=spm)
             self.assertEqual(loaded["generated_instances"][0]["source_bone_id"], 0)
             self.assertTrue(loaded["generated_instances"][0]["authored_position_influences"][0]["native_root"])
+
+    def test_rejects_contradictory_or_mistyped_native_root_influences(self):
+        invalid = [
+            _influence(7, native_root=True), _influence(0, native_root=False),
+            _influence(7, native_root=0), _influence(0, native_root=1),
+            _influence(7, native_root=None), _influence(7, native_root="false"),
+            _influence(False, native_root=True), _influence(0.25, native_root=True),
+            _influence(0.0, native_root=True), _influence("7", native_root=False),
+            _influence(99, native_root=False),
+            _influence(7, "", native_root=False), _influence(0, ""),
+            _influence(7), _influence(0),
+        ]
+        for schema in (2, 3, 5):
+            for influence in invalid:
+                with self.subTest(schema=schema, influence=influence):
+                    with self.assertRaises(NativeReceiptError):
+                        self._load_case(schema_version=schema, authored_position_influences=[influence])
+
+    def test_guidless_instance_validates_supplied_root_designations(self):
+        field = "authored_position_influences"
+        loaded = self._load_case(node_guid="", omit_instance_fields=[field])
+        self.assertNotIn(field, loaded["generated_instances"][0])
+        for influences in ([], [_influence(7, native_root=False)]):
+            with self.subTest(influences=influences):
+                loaded = self._load_case(node_guid="", authored_position_influences=influences)
+                self.assertEqual(loaded["generated_instances"][0][field], influences)
+        with self.assertRaises(NativeReceiptError):
+            self._load_case(node_guid="", authored_position_influences=[_influence(7, native_root=True)])
+
+    def test_native_root_validation_preserves_the_supported_schema_set(self):
+        with self.assertRaisesRegex(NativeReceiptError, "contract is unsupported"):
+            self._load_case(schema_version=4)
+
+    def test_read_native_root_and_named_child_weights_in_assembly(self):
+        skeleton = {"bones": [
+            {"index": 0, "name": "Root", "parent_index": -1},
+            {"index": 1, "name": "CapturedChild", "parent_index": 0},
+        ]}
+        mesh = SimpleNamespace(data=SimpleNamespace(vertices=range(8), attributes={}))
+        cases = [
+            (0, _influence(7, native_root=False), "CapturedChild"),
+            (7, _influence(0, "", native_root=True), "Root"),
+            (7, _influence(0, "Root", native_root=True), "Root"),
+        ]
+        for source_id, influence, expected_bone in cases:
+            with self.subTest(source_id=source_id, influence=influence):
+                receipt = self._load_case(
+                    source_bone_id=source_id, authored_position_influences=[influence],
+                )
+                weights, _ = _exact_native_attachment_influences(
+                    mesh, {"vertices": [2]}, 2, receipt, skeleton, "test attachment",
+                )
+                self.assertEqual(weights, [{"bone": expected_bone, "weight": 1.0}])
+
+    def test_attachment_weights_survive_renaming_and_native_id_renumbering(self):
+        rng = random.Random(20261202)
+        variants = [
+            ("SK_Elm", "Root", "Branch", 7),
+            ("SK_Weeping_Willow", "Armature", "Root", 1),
+            ("SK_자작나무", "골격.001", "가지_끝", 901),
+        ]
+        for child_id in rng.sample(range(1000, 1000000), 8):
+            stem, root, child = [f"n{rng.getrandbits(64):016x}" for _ in range(3)]
+            variants.append((stem, root, child, child_id))
+
+        mesh = SimpleNamespace(data=SimpleNamespace(vertices=range(8), attributes={}))
+        for stem, root, child, child_id in variants:
+            with self.subTest(stem=stem, root=root, child=child, child_id=child_id):
+                skeleton = make_skeleton_snapshot([
+                    {"index": 0, "name": root, "parent_index": -1},
+                    {"index": 1, "name": child, "parent_index": 0, "parent_name": root},
+                ])
+                influences = [
+                    _influence(0, "", native_root=True, weight=0.375),
+                    _influence(child_id, child, native_root=False, weight=0.625),
+                ]
+                options = dict(
+                    stem=stem, child_bone_id=child_id, authored_position_influences=influences,
+                )
+                receipt = self._load_case(**options)
+                actual, source = _exact_native_attachment_influences(
+                    mesh, {"vertices": [2]}, 2, receipt, skeleton, "fixture attachment",
+                )
+                self.assertEqual(source["native_id_zero_weight"], 0.375)
+                index = {row["name"]: row["index"] for row in skeleton["bones"]}
+                self.assertEqual(
+                    [(index[row["bone"]], row["weight"]) for row in actual],
+                    [(0, 0.375), (1, 0.625)],
+                )
+
+                for row in influences:
+                    row["native_root"] = not row["native_root"]
+                    with self.assertRaisesRegex(NativeReceiptError, "native_root"):
+                        self._load_case(**options)
+                    row["native_root"] = not row["native_root"]
+
+                for row, conflicting_name in zip(influences, (child, root)):
+                    original_name = row["exported_cluster_name"]
+                    row["exported_cluster_name"] = conflicting_name
+                    receipt = self._load_case(
+                        stem=stem, child_bone_id=child_id,
+                        authored_position_influences=[{**row, "weight": 1.0}],
+                    )
+                    with self.assertRaisesRegex(ClusterAssemblyBuildError, "index-zero root"):
+                        _exact_native_attachment_influences(
+                            mesh, {"vertices": [2]}, 2, receipt, skeleton, "fixture attachment",
+                        )
+                    row["exported_cluster_name"] = original_name
+
+                influences[1]["exported_cluster_name"] = child + ".001"
+                receipt = self._load_case(**options)
+                with self.assertRaisesRegex(ClusterAssemblyBuildError, "absent from the exact FBX skeleton"):
+                    _exact_native_attachment_influences(
+                        mesh, {"vertices": [2]}, 2, receipt, skeleton, "fixture attachment",
+                    )
+
+    def test_native_bone_table_and_owner_ids_are_exact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spm, path = self._write(Path(tmp))
+            original = path.read_text(encoding="utf-8")
+            for table, field, invalid_values in (
+                ("bones", "id", (7.5, 7.0, "7", False, -1)),
+                ("bones", "parent_id", (0.25, "0", False, -1, 43)),
+                ("generated_instances", "source_bone_id", (7.5, "7", False, -1, 43)),
+            ):
+                for value in invalid_values:
+                    with self.subTest(table=table, field=field, value=value):
+                        payload = json.loads(original)
+                        payload[table][0][field] = value
+                        path.write_text(json.dumps(payload), encoding="utf-8")
+                        with self.assertRaises(NativeReceiptError):
+                            load_native_export_receipt(path, source_spm=spm)
+
+    def test_native_id_and_start_cluster_binding_is_one_to_one_across_owners(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for second_id, second_name in ((7, "Other"), (19, "CapturedNode")):
+                with self.subTest(second_id=second_id, second_name=second_name):
+                    spm, path = self._write(Path(tmp))
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                    payload["bones"].append({**payload["bones"][0], "id": 19})
+                    second = {
+                        **payload["generated_instances"][0],
+                        "node_guid": base64.b64encode(bytes(range(16, 32))).decode(),
+                        "vertex_ranges": [[6, 7]],
+                        "authored_position_influences": [_influence(second_id, second_name, native_root=False)],
+                    }
+                    payload["generated_instances"].append(second)
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                    with self.assertRaisesRegex(NativeReceiptError, "FBX start cluster"):
+                        load_native_export_receipt(path, source_spm=spm)
+
+    def test_materialized_native_mappings_are_bound_to_read_receipt_and_skeleton(self):
+        expected = [
+            {"bone_id": 0, "native_root": True, "exported_cluster_name": ""},
+            {"bone_id": 7, "native_root": False, "exported_cluster_name": "Node"},
+        ]
+        skeleton = [
+            {"index": 0, "name": "Rig", "parent_index": -1},
+            {"index": 1, "name": "Node", "parent_index": 0},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            spm, path = self._write(Path(tmp), authored_position_influences=[
+                _influence(7, "Node", native_root=False, weight=0.75),
+                _influence(0, "", native_root=True, weight=0.25),
+            ])
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            mappings = []
+            load_native_export_receipt(
+                path, source_spm=spm, skeleton_bones=skeleton,
+                expected_sha256=digest, root_mappings_out=mappings,
+            )
+            self.assertEqual(mappings, expected)
+            path.write_bytes(path.read_bytes() + b"\n")
+            with self.assertRaises(NativeReceiptFingerprintMismatch):
+                load_native_export_receipt(path, expected_sha256=digest)
+        with self.assertRaisesRegex(NativeReceiptError, "conflicts with FBX cluster"):
+            validate_native_root_mappings(mappings, [{**skeleton[0], "name": "Node"}])
+
+    def test_cached_v20_and_fresh_build_validate_the_same_native_skeleton(self):
+        mesh = SimpleNamespace(type="MESH")
+        matrix = [[int(i == j) for j in range(4)] for i in range(4)]
+        root = SimpleNamespace(name="IndexZero", parent=None, matrix_local=matrix)
+        child = SimpleNamespace(name="CapturedNode", parent=root, matrix_local=matrix)
+        armature = SimpleNamespace(type="ARMATURE", data=SimpleNamespace(bones=[root, child]))
+        snapshot = builder.snapshot_blender_armature(armature)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, {"bpy": SimpleNamespace()}):
+            folder = Path(tmp)
+            artifact = folder / "cached.fbx"
+            artifact.write_bytes(b"cache test FBX")
+            record = builder.file_fingerprint(artifact)
+            for name in (child.name, root.name):
+                spm, receipt_path = self._write(
+                    folder, authored_position_influences=[_influence(7, name, native_root=False)],
+                )
+                handoff = {"spm": builder.file_fingerprint(spm)}
+                signature = builder._assembly_build_input_signature(
+                    handoff, record, record, builder.file_fingerprint(receipt_path),
+                )
+                self.assertEqual(signature["schema_version"], 20)
+                manifest = {
+                    "kind": builder.MANIFEST_KIND, "status": "ready", "content_decision": "build",
+                    "build_cache": signature, "base": {"fbx": record}, "assembly_source_blend": record,
+                    "final_skeleton": snapshot, "wind_contract": {"wind_json": record},
+                    "attachment_bone_contract": {
+                        "policy": "native_modeler_runtime_receipt_v5_exact_pose_skeleton_index_zero",
+                        "receipt": builder.file_fingerprint(receipt_path),
+                    },
+                    "parts": [{"fbx": record, "bindings": [{
+                        "bone_influences": [{"bone": name, "weight": 1.0}],
+                        "bone_influence_source": {
+                            "native_root_resolution": "not_required", "native_root_bone": "",
+                            "geometry_ordinal": 0, "native_vertex_indices": [2], "source_bone_id": 7,
+                            "node_guid": base64.b64encode(bytes(range(16))).decode("ascii"),
+                        },
+                    }]}],
+                }
+                (folder / "tree_cluster_assembly_bindings.json").write_text(json.dumps(manifest), encoding="utf-8")
+                arguments = (handoff, armature, mesh, folder, artifact, artifact)
+                with mock.patch.object(builder, "content_build_decision", return_value="build"):
+                    if name == child.name:
+                        actual = builder.build_blender_assembly_inputs(*arguments, target_native_receipt_path=receipt_path)
+                        self.assertTrue(actual["cache_reused"])
+                    else:
+                        for force in (False, True):
+                            with self.assertRaisesRegex(ClusterAssemblyBuildError, "conflicts with FBX cluster"):
+                                builder.build_blender_assembly_inputs(
+                                    *arguments, target_native_receipt_path=receipt_path, force_rebuild=force,
+                                )
 
     def test_rejects_missing_nonzero_bone_parent(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -318,22 +588,7 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
                 load_native_export_receipt(receipt_path, source_spm=spm)
 
     def test_previous_v3_receipt_remains_readable_without_runtime_tangent(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            spm, receipt_path = self._write(Path(temporary))
-            payload = json.loads(receipt_path.read_text(encoding="utf-8"))
-            payload["schema_version"] = 3
-            payload["identity_policy"] = (
-                "modeler_parsed_runtime_and_fbx_serializer_records_v3"
-            )
-            payload["generated_instances"][0].pop(
-                "authored_tangent_native_unit"
-            )
-            receipt_path.write_text(json.dumps(payload), encoding="utf-8")
-
-            receipt = load_native_export_receipt(
-                receipt_path,
-                source_spm=spm,
-            )
+        receipt = self._load_case(schema_version=3)
 
         self.assertNotIn(
             "authored_tangent_native_unit",
@@ -341,22 +596,7 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
         )
 
     def test_legacy_receipt_uses_raw_native_xyz_not_declared_axis_swap(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            spm, receipt_path = self._write(Path(temporary))
-            payload = json.loads(receipt_path.read_text(encoding="utf-8"))
-            payload["schema_version"] = 2
-            payload.pop("identity_policy", None)
-            payload["generated_instances"][0].pop(
-                "authored_tangent_native_unit"
-            )
-            payload["coordinate_contract"][
-                "blender_xyz_from_native_xyz"
-            ] = ["x*0.3048", "z*0.3048", "-y*0.3048"]
-            receipt_path.write_text(json.dumps(payload), encoding="utf-8")
-            receipt = load_native_export_receipt(
-                receipt_path,
-                source_spm=spm,
-            )
+        receipt = self._load_case(schema_version=2)
 
         self.assertEqual(
             native_position_to_blender_world(receipt, (1.0, 2.0, 3.0)),

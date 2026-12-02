@@ -1,3 +1,4 @@
+import copy
 import gzip
 import hashlib
 import importlib.machinery
@@ -5671,33 +5672,353 @@ class SafetyTests(unittest.TestCase):
             self.assertFalse(
                 sbs_auto.normalize_graphs_through_cluster(copied, graphs)["changed"])
 
+    def _copy_bark_fixture(self, name):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "bark.sbs"
+        shutil.copyfile(Path(__file__).with_name("fixtures") / name, path)
+        return path
+
+    def _bark_cluster(self, path):
+        graph = ET.parse(path).find("content/graph")
+        return next(node for node in graph.findall("compNodes/compNode")
+                    if node.find("uid").get("v") == "300")
+
+    def _add_second_bark_dependency(self, tree):
+        dep = copy.deepcopy(tree.find("dependencies/dependency/uid[@v='2']/.."))
+        dep.find("uid").set("v", "7")
+        dep.find("filename").set("v", "other/Cluster_System_01.sbsar")
+        tree.find("dependencies").append(dep)
+
+    def _assert_bark_rejected_without_writing(self, path):
+        original = path.read_bytes()
+        with self.assertRaises(RuntimeError):
+            sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def _assert_bark_normalized(self, path, result, expected_inputs):
+        rows = self._bark_cluster(path).findall("connections/connection")
+        by_slot = {row.find("identifier").get("v"): row for row in rows}
+        self.assertCountEqual(by_slot, [*expected_inputs, *result["graphs"][0]["neutral_slots"]])
+        self.assertEqual(len(rows), len(by_slot))
+        for original in self._bark_cluster(result["backup"]).findall("connections/connection"):
+            slot = original.find("identifier").get("v")
+            self.assertEqual(ET.tostring(by_slot[slot]).strip(), ET.tostring(original).strip())
+        for slot, (source_uid, pin_uid) in expected_inputs.items():
+            with self.subTest(slot=slot):
+                row = by_slot[slot]
+                self.assertEqual(row.find("connRef").get("v"), source_uid)
+                pin = row.find("connRefOutput")
+                if pin_uid is None:
+                    self.assertIsNone(pin)
+                else:
+                    self.assertEqual(pin.get("v"), pin_uid)
+
+        state = sbs_auto.graph_cluster_normalization_state(path, "T_bark")
+        self.assertTrue(state["integrity"]["valid"])
+        self.assertTrue(state["fully_normalized"])
+        self.assertCountEqual(state["outputs"], sbs_auto.CLUSTER_GRAPH_OUTPUTS)
+        self.assertEqual(state["normalized_outputs"], {
+            role: True for role in ("color", "extra", "normal", "height", "opacity", "subsurface")
+        })
+        saved = path.read_bytes()
+        second = sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+        self.assertFalse(second["changed"])
+        self.assertIsNone(second["backup"])
+        self.assertEqual(path.read_bytes(), saved)
+
     def test_legacy_packed_bark_outputs_are_unpacked_into_cluster_inputs(self):
-        source = Path(
-            r"D:\OneDrive\Forestportfolio\02_nature\Tree\tree_densiflora\texture\tree_densiflora_set_01.sbs"
-        )
-        graph = "T_bark_densiflora_01"
-        if not source.exists():
-            self.skipTest("Densiflora procedural SBS is unavailable")
-        fixture = self._pre_cluster_normalization_fixture(source, [graph])
-        with tempfile.TemporaryDirectory() as temp:
-            copied = Path(temp) / source.name
-            shutil.copy2(fixture, copied)
+        for has_authored_opacity, dependency in ((False, "2"), (True, "2"), (True, "7")):
+            with self.subTest(has_authored_opacity=has_authored_opacity, dependency=dependency):
+                path = self._copy_bark_fixture("bark_legacy_packed.sbs")
+                tree = ET.parse(path)
+                cluster_path = f"pkg:///Cluster_System_01?dependency={dependency}"
+                if dependency == "7":
+                    self._add_second_bark_dependency(tree)
+                    tree.find(".//compInstance/path[@v='pkg:///Cluster_System_01?dependency=2']").set(
+                        "v", cluster_path)
+                expected = {
+                    "Base_Color": ("10", "11"), "Ambient_Occlusion": ("40", "41"),
+                    "Roughness": ("30", "31"), "Height": ("20", "21"), "Normal": ("160", "161"),
+                }
+                if has_authored_opacity:
+                    expected["Opacity"] = ("180", "184")  # The alpha pin of RGBA Split.
+                else:
+                    inputs = tree.find(".//compNode/uid[@v='300']/../connections")
+                    inputs.remove(inputs.find("connection/identifier[@v='Opacity']/.."))
+                tree.write(path, encoding="utf-8", xml_declaration=True)
 
-            result = sbs_auto.normalize_graph_through_cluster(copied, graph)
+                result = sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+                graph_result = result["graphs"][0]
+                sources = graph_result["input_sources"]
+                self.assertEqual(sources["Base_Color"]["identifier"], "color")
+                self.assertEqual(sources["Ambient_Occlusion"]["identifier"], "extra.R")
+                self.assertEqual(sources["Roughness"]["identifier"], "extra.G")
+                self.assertEqual(sources["Height"]["identifier"], "extra.B")
+                self.assertEqual(sources["Normal"]["source_kind"], "unique_height_to_normal")
+                self.assertEqual("Opacity" in graph_result["neutral_slots"], not has_authored_opacity)
+                self.assertEqual(graph_result["removed_duplicate_outputs"], ["color_1", "extra_1"])
+                actual = self._bark_cluster(path).find("compImplementation/compInstance/path")
+                self.assertEqual(actual.get("v"), cluster_path)
+                self._assert_bark_normalized(path, result, expected)
 
-            graph_result = result["graphs"][0]
-            sources = graph_result["input_sources"]
-            self.assertEqual(sources["Base_Color"]["identifier"], "color")
-            self.assertEqual(sources["Ambient_Occlusion"]["identifier"], "extra.R")
-            self.assertEqual(sources["Roughness"]["identifier"], "extra.G")
-            self.assertEqual(sources["Height"]["identifier"], "extra.B")
-            self.assertEqual(
-                sources["Normal"]["source_kind"], "unique_height_to_normal")
-            self.assertEqual(
-                graph_result["removed_duplicate_outputs"], ["color_1", "extra_1"])
-            state = sbs_auto.graph_cluster_normalization_state(copied, graph)
-            self.assertTrue(state["fully_normalized"])
-            self.assertTrue(state["integrity"]["valid"])
+    def test_six_output_bark_preserves_existing_cluster_channels_and_pin_spelling(self):
+        path = self._copy_bark_fixture("bark_six_outputs.sbs")
+        before = sbs_auto.graph_cluster_normalization_state(path, "T_bark")
+        self.assertCountEqual(before["outputs"], sbs_auto.RENDER_MAPS)
+        self.assertTrue(all(before["normalized_outputs"].values()))
+        original_cluster = ET.tostring(self._bark_cluster(path))
+        result = sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+        self.assertEqual(result["graphs"][0]["removed_duplicate_outputs"], [])
+        self.assertEqual(result["graphs"][0]["neutral_slots"], [])
+        self.assertEqual(result["graphs"][0]["added_resources"], [])
+        self.assertEqual(ET.tostring(self._bark_cluster(path)), original_cluster)
+        self._assert_bark_normalized(path, result, {
+            "Base_Color": ("110", None), "Height": ("120", None),
+            "Roughness": ("130", None), "Ambient_Occlusion": ("140", None),
+            "Opacity": ("50", None), "Normal": ("160", "161"),
+        })
+
+    def _retain_bark_outputs(self, graph, identifiers):
+        outputs = graph.find("graphOutputs")
+        nodes = graph.find("compNodes")
+        roots = graph.find("root/rootOutputs")
+        for output in outputs.findall("graphoutput"):
+            if output.find("identifier").get("v") in identifiers:
+                continue
+            uid = output.find("uid").get("v")
+            bridge_path = f"compNode/compImplementation/compOutputBridge/output[@v='{uid}']/../../.."
+            nodes.remove(nodes.find(bridge_path))
+            roots.remove(roots.find(f"rootOutput/output[@v='{uid}']/.."))
+            outputs.remove(output)
+
+    def test_partial_bark_outputs_preserve_the_entire_authored_cluster(self):
+        five = ("color", "extra", "normal", "height", "subsurface")
+        for roles, missing_height in ((five, False), (("roughness",), False), (five, True)):
+            with self.subTest(roles=roles, missing_height=missing_height):
+                path = self._copy_bark_fixture("bark_six_outputs.sbs")
+                tree = ET.parse(path)
+                graph = tree.find("content/graph")
+                if roles == ("roughness",):
+                    # Exercise a standard authoring output outside the six render maps.
+                    old_name = graph.find("graphOutputs/graphoutput/identifier[@v='height']")
+                    old_name.set("v", "roughness")
+                    height_pin = graph.find("compNodes/compNode/uid[@v='453']/../"
+                                            "connections/connection/connRefOutput")
+                    height_pin.set("v", "303")
+                self._retain_bark_outputs(graph, roles)
+                if missing_height:
+                    inputs = graph.find("compNodes/compNode/uid[@v='300']/../connections")
+                    inputs.remove(inputs.find("connection/identifier[@v='Height']/.."))
+                tree.write(path, encoding="utf-8", xml_declaration=True)
+                original_cluster = ET.tostring(self._bark_cluster(path))
+                before = sbs_auto.graph_cluster_normalization_state(path, "T_bark")
+                self.assertCountEqual(before["outputs"], roles)
+                expected_inputs = {
+                    slot: (edge["conn_ref"], edge["conn_ref_output"] or None)
+                    for slot, edge in before["cluster_inputs"].items()
+                }
+
+                result = sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+
+                self.assertEqual(result["graphs"][0]["neutral_slots"], [])
+                self.assertEqual(result["graphs"][0]["added_resources"], [])
+                self.assertEqual(ET.tostring(self._bark_cluster(path)), original_cluster)
+                self._assert_bark_normalized(path, result, expected_inputs)
+
+    def test_ambiguous_bark_output_routes_leave_package_untouched(self):
+        for case in ("omitted_pin", "wrong_channel", "missing_component_output",
+                     "missing_output_bridging", "mixed_raw_output", "second_bridge_to_raw"):
+            with self.subTest(case=case):
+                path = self._copy_bark_fixture("bark_six_outputs.sbs")
+                tree = ET.parse(path)
+                nodes = tree.find("content/graph/compNodes")
+                cluster = nodes.find("compNode/uid[@v='300']/..")
+                bridge = nodes.find("compNode/uid[@v='454']/..")  # Opacity output.
+                edge = bridge.find("connections/connection")
+                if case == "omitted_pin":
+                    edge.remove(edge.find("connRefOutput"))
+                elif case == "wrong_channel":
+                    edge.find("connRefOutput").set("v", "305")  # Height.
+                elif case == "missing_component_output":
+                    outputs = cluster.find("compOutputs")
+                    outputs.remove(outputs.find("compOutput/uid[@v='310']/.."))
+                elif case == "missing_output_bridging":
+                    pins = cluster.find("compImplementation/compInstance/outputBridgings")
+                    pins.remove(pins.find("outputBridging/identifier[@v='opacity']/.."))
+                else:
+                    if case == "second_bridge_to_raw":
+                        duplicate = copy.deepcopy(bridge)
+                        duplicate.find("uid").set("v", "999")
+                        nodes.append(duplicate)
+                        edge = duplicate.find("connections/connection")
+                    edge.find("connRef").set("v", "50")
+                    edge.find("connRefOutput").set("v", "51")
+                tree.write(path, encoding="utf-8", xml_declaration=True)
+                self._assert_bark_rejected_without_writing(path)
+
+    def test_ambiguous_legacy_packed_sources_leave_package_untouched(self):
+        for case in ("foreign_extra_pin", "duplicate_red", "postprocessed_cluster_color"):
+            with self.subTest(case=case):
+                path = self._copy_bark_fixture("bark_legacy_packed.sbs")
+                tree = ET.parse(path)
+                nodes = tree.find("content/graph/compNodes")
+                if case == "foreign_extra_pin":
+                    edge = nodes.find("compNode/uid[@v='451']/../connections/connection")
+                    edge.find("connRefOutput").set("v", "11")  # Color's output, not the RGBA merge.
+                elif case == "duplicate_red":
+                    channels = nodes.find("compNode/uid[@v='170']/../connections")
+                    duplicate = copy.deepcopy(channels.find("connection/identifier[@v='G']/.."))
+                    duplicate.find("identifier").set("v", "R")
+                    channels.append(duplicate)
+                else:
+                    # A transform of Cluster.color is a downstream result. Rebinding it as
+                    # Base_Color would feed the Cluster back into itself.
+                    nodes.append(ET.fromstring("""
+                        <compNode><uid v="190"/><connections><connection>
+                          <identifier v="input1"/><connRef v="300"/><connRefOutput v="308"/>
+                        </connection></connections>
+                        <compOutputs><compOutput><uid v="191"/><comptype v="1"/></compOutput></compOutputs>
+                        <compImplementation><compFilter><filter v="transformation"/><parameters/>
+                        </compFilter></compImplementation></compNode>"""))
+                    edge = nodes.find("compNode/uid[@v='450']/../connections/connection")
+                    edge.find("connRef").set("v", "190")
+                    edge.find("connRefOutput").set("v", "191")
+                tree.write(path, encoding="utf-8", xml_declaration=True)
+                self._assert_bark_rejected_without_writing(path)
+
+    def test_complete_bark_canonicalizes_output_name_without_changing_cluster(self):
+        path = self._copy_bark_fixture("bark_six_outputs.sbs")
+        sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+        tree = ET.parse(path)
+        tree.find(".//graphoutput/identifier[@v='roughness']").set("v", "ROUGHNESS")
+        self._add_second_bark_dependency(tree)
+        cluster = tree.find(".//compNode/uid[@v='300']/..")
+        instance = cluster.find("compImplementation/compInstance")
+        instance.find("path").set("v", "pkg:///Cluster_System_01?dependency=7")
+        instance.find("parameters").append(ET.fromstring("""
+            <parameter><name v="Height_blend"/><relativeTo v="0"/><paramValue>
+            <constantValueFloat1 v="0.75"/></paramValue></parameter>"""))
+        tree.write(path, encoding="utf-8", xml_declaration=True)
+        original = ET.tostring(cluster)
+
+        result = sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+
+        self.assertEqual(ET.tostring(self._bark_cluster(path)), original)
+        self.assertEqual(result["graphs"][0]["neutral_slots"], [])
+        self._assert_bark_normalized(path, result, {
+            "Base_Color": ("110", None), "Height": ("120", None),
+            "Roughness": ("130", None), "Ambient_Occlusion": ("140", None),
+            "Opacity": ("50", None), "Normal": ("160", "161"),
+        })
+
+    def test_duplicate_bark_output_connection_fields_at_partial_and_complete_layouts(self):
+        complete = self._copy_bark_fixture("bark_six_outputs.sbs")
+        sbs_auto.normalize_graph_through_cluster(complete, "T_bark")
+        complete_state = sbs_auto.graph_cluster_normalization_state(complete, "T_bark")
+        self.assertTrue(complete_state["fully_normalized"])
+        for full in (False, True):
+            for tag, wrong_value in (("identifier", "otherInput"), ("connRef", "50"),
+                                     ("connRefOutput", "309")):
+                for wrong_first in (False, True):
+                    with self.subTest(full=full, tag=tag, wrong_first=wrong_first):
+                        path = self._copy_bark_fixture("bark_six_outputs.sbs")
+                        tree = ET.parse(complete if full else path)
+                        edge = tree.find(".//compNode/uid[@v='450']/../connections/connection")
+                        # Color selects Cluster output 308. Output 309 is extra.
+                        duplicate = ET.Element(tag, v=wrong_value)
+                        if wrong_first:
+                            edge.insert(list(edge).index(edge.find(tag)), duplicate)
+                        else:
+                            edge.append(duplicate)
+                        tree.write(path, encoding="utf-8", xml_declaration=True)
+                        self._assert_bark_rejected_without_writing(path)
+
+    def test_invalid_bark_cluster_inputs_leave_package_untouched(self):
+        # Give every other channel explicit pins to isolate the malformed optional edge.
+        for case in ("multiple_outputs", "no_outputs", "foreign_pin", "unknown_node",
+                     "pin_as_node", "duplicate_slot", "missing_identifier", "empty_pin"):
+            with self.subTest(case=case):
+                path = self._copy_bark_fixture("bark_six_outputs.sbs")
+                tree = ET.parse(path)
+                nodes = tree.findall("content/graph/compNodes/compNode")
+                by_uid = {node.find("uid").get("v"): node for node in nodes}
+                cluster_edges = {
+                    edge.find("identifier").get("v"): edge
+                    for edge in by_uid["300"].findall("connections/connection")
+                }
+                for slot, pin in (("Base_Color", "111"), ("Height", "121"),
+                                  ("Roughness", "131"), ("Ambient_Occlusion", "141")):
+                    ET.SubElement(cluster_edges[slot], "connRefOutput", v=pin)
+                connection = cluster_edges["Opacity"]
+                if case == "multiple_outputs":
+                    output = ET.SubElement(by_uid["50"].find("compOutputs"), "compOutput")
+                    ET.SubElement(output, "uid", v="52")
+                    ET.SubElement(output, "comptype", v="2")
+                elif case == "no_outputs":
+                    by_uid["50"].find("compOutputs").clear()
+                elif case == "foreign_pin":
+                    ET.SubElement(connection, "connRefOutput", v="161")
+                elif case in ("unknown_node", "pin_as_node"):
+                    connection.find("connRef").set("v", "999" if case == "unknown_node" else "161")
+                elif case == "duplicate_slot":
+                    by_uid["300"].find("connections").append(copy.deepcopy(connection))
+                elif case == "missing_identifier":
+                    connection.remove(connection.find("identifier"))
+                else:
+                    ET.SubElement(connection, "connRefOutput", v="")
+                tree.write(path, encoding="utf-8", xml_declaration=True)
+                self._assert_bark_rejected_without_writing(path)
+
+    def test_six_output_bark_rebuilds_dangling_input_from_intact_authoring_graph(self):
+        path = self._copy_bark_fixture("bark_six_outputs.sbs")
+        tree = ET.parse(path)
+        managed = tree.find("content/graph")
+        authoring = copy.deepcopy(managed)
+        authoring.find("identifier").set("v", "bark")
+        for elem in authoring.iter():
+            if elem.tag in ("uid", "output", "connRef", "connRefOutput"):
+                elem.set("v", str(1000 + int(elem.get("v"))))
+        tree.find("content").append(authoring)
+        opacity = managed.find(".//connection/identifier[@v='Opacity']/../connRef")
+        opacity.set("v", "999")
+        tree.write(path, encoding="utf-8", xml_declaration=True)
+
+        result = sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+
+        self.assertEqual(result["graphs"][0]["repaired_from"], "bark")
+        state = sbs_auto.graph_cluster_normalization_state(path, "T_bark")
+        self.assertTrue(state["integrity"]["valid"])
+        self.assertTrue(state["fully_normalized"])
+        self.assertTrue(all(state["normalized_outputs"].values()))
+        self.assertCountEqual(state["cluster_inputs"], (
+            "Normal", "Opacity", "Base_Color", "Height", "Roughness", "Ambient_Occlusion",
+        ))
+        intact = ET.parse(path).find("content/graph/identifier[@v='bark']/..")
+        self.assertEqual(ET.tostring(intact), ET.tostring(authoring))
+
+    def test_six_output_bark_resolves_only_unambiguous_cluster_dependency(self):
+        for ambiguous in (False, True):
+            with self.subTest(ambiguous=ambiguous):
+                path = self._copy_bark_fixture("bark_six_outputs.sbs")
+                tree = ET.parse(path)
+                expected = "pkg:///Cluster_System_01?dependency=2"
+                target = tree.find(f".//compInstance/path[@v='{expected}']")
+                target.set("v", "pkg:///Cluster_System_01?dependency=999")
+                if ambiguous:
+                    self._add_second_bark_dependency(tree)
+                tree.write(path, encoding="utf-8", xml_declaration=True)
+                if ambiguous:
+                    original = path.read_bytes()
+                    with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                        sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(list(path.parent.iterdir()), [path])
+                else:
+                    sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+                    repaired = self._bark_cluster(path).find("compImplementation/compInstance/path")
+                    self.assertEqual(repaired.get("v"), expected)
 
 
 class SharedTextureContractConsumptionTests(unittest.TestCase):
