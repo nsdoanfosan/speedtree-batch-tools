@@ -1918,11 +1918,9 @@ class App:
             )
             mapping = dialog.result
             if mapping is None:
-                assignments.append(
-                    (item["file"], suggestion, False)
-                )
-            else:
-                assignments.append((item["file"], mapping, True))
+                self.status_var.set("자식 연결 취소")
+                return
+            assignments.append((item["file"], mapping))
         if not assignments and not promote_master:
             return
 
@@ -1933,13 +1931,12 @@ class App:
             live_manifest = engine.load_manifest(folder)
             live_group = engine.find_group(live_manifest, master)
             live_group["base_categories"] = categories
-            for name, mapping, confirmed in assignments:
+            for name, mapping in assignments:
                 engine.assign_follower(
                     live_manifest,
                     master,
                     name,
                     mapping,
-                    confirmed=confirmed,
                 )
             engine.save_manifest(folder, live_manifest)
             return {
