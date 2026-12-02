@@ -1593,6 +1593,25 @@ class GeneratorSyncTests(unittest.TestCase):
         self.assertEqual(relations["tree_04.spm"]["role"], "master")
         self.assertNotIn("tree_04.spm", manifest["independent"])
 
+    def test_reparent_master_requires_explicit_reassignment_of_its_children(self):
+        first, second, child = "a.spm", "b.spm", "child.spm"
+        manifest = sync.default_manifest()
+        sync.set_master(manifest, first)
+        sync.set_master(manifest, second)
+        sync.assign_follower(manifest, first, child, {"Leaf 2": "Leaf"})
+        sync.find_group(manifest, first)["followers"][0]["last_sync"] = "2026-12-01"
+        before = copy.deepcopy(manifest)
+        with self.assertRaisesRegex(sync.SyncError, "자식이 1개"):
+            sync.assign_follower(manifest, second, first, {})
+        self.assertEqual(manifest, before)
+
+        sync.assign_follower(manifest, second, child, {"Leaf 2": "Branch"})
+        child_record = copy.deepcopy(sync.find_group(manifest, second)["followers"][0])
+        sync.assign_follower(manifest, second, first, {})
+        self.assertEqual([item["master"] for item in manifest["groups"]], [second])
+        self.assertIn(child_record, sync.find_group(manifest, second)["followers"])
+        self.assertEqual(sync.relation_index(manifest)[first]["role"], "follower")
+
     def test_master_promotion_applies_base_mapping_colors_without_followers(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

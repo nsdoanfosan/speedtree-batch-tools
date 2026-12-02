@@ -3233,6 +3233,18 @@ def set_independent(manifest: dict, filenames: list[str]) -> dict:
     return manifest
 
 
+def validate_follower_selection(manifest: dict, filenames: set[str]) -> None:
+    for group in manifest.get("groups", []):
+        children = group.get("followers") or []
+        master = group.get("master")
+        if master in filenames and children:
+            raise SyncError(
+                f"{master}에는 연결된 자식이 {len(children)}개 있습니다. "
+                "자식의 기존 매핑을 보존하려면 먼저 각 자식을 다른 마스터에 "
+                "재연결하거나 독립으로 지정한 뒤 다시 시도하세요."
+            )
+
+
 def assign_follower(
     manifest: dict,
     master: str,
@@ -3240,10 +3252,11 @@ def assign_follower(
     base_map: dict[str, str | None],
     confirmed: bool = True,
 ) -> dict:
+    if filename == master:
+        raise SyncError(f"마스터를 자신의 자식으로 연결할 수 없습니다: {master}")
+    group = find_group(manifest, master)
+    validate_follower_selection(manifest, {filename})
     _remove_relation(manifest, filename)
-    group = next((item for item in manifest.get("groups", []) if item.get("master") == master), None)
-    if group is None:
-        raise SyncError(f"마스터가 설정에 없습니다: {master}")
     group.setdefault("followers", []).append({
         "file": filename,
         "base_map": base_map,
