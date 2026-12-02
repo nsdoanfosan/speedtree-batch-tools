@@ -107,6 +107,18 @@ class SharedQueueEnqueueError(RuntimeError):
     """A runnable local mutation could not enter the global FIFO."""
 
 
+def _cancellable_read_progress(report):
+    """Honor cancellation between read-only units without interrupting a commit."""
+    check_cancel = getattr(report, "raise_if_cancelled", None)
+
+    def progress(stage, percent):
+        if check_cancel is not None:
+            check_cancel()
+        report(stage, percent)
+
+    return progress
+
+
 def find_default_xml_ini() -> str:
     sk_config = REPO_DIR / "sk_batch" / "sk_batch_config.json"
     if sk_config.is_file():
@@ -1031,6 +1043,7 @@ class App:
         generation = self.refresh_generation
 
         def scan(report):
+            report = _cancellable_read_progress(report)
             scan_report = report
             if not fast:
                 scan_report = lambda stage, percent: report(
@@ -1120,6 +1133,7 @@ class App:
         sk_only = bool(self.sk_only_var.get())
 
         def scan(report):
+            report = _cancellable_read_progress(report)
             return engine.scan_exact_folders(
                 targets,
                 sk_only=sk_only,
@@ -4345,6 +4359,7 @@ class App:
             return
 
         def build(report):
+            report = _cancellable_read_progress(report)
             folder = followers[0]["folder"]
             master = followers[0]["master"]
             prepared = engine.build_group_sync_plans(

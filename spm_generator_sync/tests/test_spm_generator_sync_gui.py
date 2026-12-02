@@ -129,8 +129,10 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
                 Path(r"D:\Trees"),
                 sk_only=True,
                 verify_physical=False,
-                progress_callback=report,
+                progress_callback=mock.ANY,
             )
+            scan.call_args.kwargs["progress_callback"]("first folder", 10)
+            report.assert_called_once_with("first folder", 10)
         self.assertEqual(result["board"], [])
         self.assertIsNone(result["render_analysis"])
         done(result)
@@ -1542,6 +1544,32 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
             self.assertEqual(str(app.apply_button.cget("state")), "normal")
         finally:
             root.destroy()
+
+    def test_cancelled_refresh_stops_before_scanning_another_folder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "second").mkdir()
+            for fast in (False, True):
+                with self.subTest(fast=fast):
+                    app = GUI.App.__new__(GUI.App)
+                    app.root_var = mock.Mock()
+                    app.root_var.get.return_value = temporary
+                    app.sk_only_var = mock.Mock()
+                    app.persist_config = mock.Mock()
+                    app._start_job = mock.Mock()
+                    app.refresh(fast=fast)
+                    scan = app._start_job.call_args.args[1]
+                    report = mock.Mock()
+                    # Request cancellation during the first folder scan.
+                    report.raise_if_cancelled.side_effect = [
+                        None, GUI.engine.SyncCancelled("cancelled_at_safe_boundary"),
+                    ]
+                    with mock.patch.object(
+                        GUI.engine, "discover_cluster_blend_relations", return_value=[]
+                    ) as discover:
+                        with self.assertRaises(GUI.engine.SyncCancelled):
+                            scan(report)
+                    self.assertEqual(discover.call_count, 1)
 
     def test_slow_refresh_runs_off_tk_thread_and_keeps_events_flowing(self):
         root = tk.Tk()
