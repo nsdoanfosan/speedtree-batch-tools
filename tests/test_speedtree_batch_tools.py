@@ -78,6 +78,8 @@ class IntegratedLauncherTests(unittest.TestCase):
         owner.root = FakeRoot()
         owner.notebook = FakeNotebook()
         owner.tabs = [object(), object(), object()]
+        owner._closing = False
+        owner._load_after_ids = {}
         owner.apps = {}
         owner.load_states = ["loaded", "pending", "pending"]
         owner.status_var = FakeVar()
@@ -140,6 +142,8 @@ class IntegratedLauncherTests(unittest.TestCase):
         owner.root = FakeRoot()
         owner.notebook = FakeNotebook()
         owner.tabs = [object(), object(), object()]
+        owner._closing = False
+        owner._load_after_ids = {}
         owner.apps = {}
         owner.load_states = ["loaded", "pending", "scheduled"]
         owner.status_var = FakeVar()
@@ -548,6 +552,11 @@ class IntegratedLauncherTests(unittest.TestCase):
         owner = object.__new__(self.launcher.IntegratedApp)
         owner.root = root
         owner.apps = {0: async_app, 1: sync_app}
+        owner._closing = False
+        owner._load_after_ids = {}
+        owner.load_states = ["loaded", "loaded"]
+        owner._poll_after_id = None
+        owner._completion_after_id = None
         owner.find_dialog = None
 
         with mock.patch.object(
@@ -578,6 +587,117 @@ class IntegratedLauncherTests(unittest.TestCase):
             owner.close()
         self.assertEqual(root.destroy_calls, 1)
 
+    def _tk_root(self):
+        try:
+            root = self.launcher.tk.Tk()
+        except self.launcher.tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        root.withdraw()
+
+        def cleanup():
+            if root.tk.call("info", "commands", "."):
+                root.destroy()
+
+        self.addCleanup(cleanup)
+        return root
+
+    def test_close_freezes_lazy_loads_and_releases_host_timers_in_tk(self):
+        root = self._tk_root()
+        completions = []
+        first = mock.Mock()
+        first.shutdown_shared_queue = lambda *, on_complete: completions.append(on_complete)
+        module = mock.Mock()
+        module.App.return_value = first
+        with mock.patch.object(self.launcher, "load_tool_module", return_value=module), \
+                mock.patch.object(self.launcher, "shutdown_process_supervisor", return_value={}):
+            owner = self.launcher.IntegratedApp(root)
+            root.update_idletasks()
+            owner.open_find()
+            find_timer = owner.find_dialog._show_after_id
+            owner._show_activity_complete({0})
+            owner.select_tab(1)
+            timers = {owner._load_after_ids[1], owner._poll_after_id, owner._completion_after_id, find_timer}
+            self.assertTrue(timers.issubset(root.tk.call("after", "info")))
+            owner.close()
+            owner.select_tab(2)
+            owner.retry(1)
+            root.update_idletasks()
+            self.assertEqual(set(owner.apps), {0})
+            self.assertEqual(owner.load_states, ["loaded", "pending", "pending"])
+            self.assertEqual(len(completions), 1)
+            completions[0]()
+            self.assertTrue(timers.isdisjoint(root.tk.call("after", "info")))
+            self.assertEqual(module.App.call_count, 1)
+            first.persist_config.assert_called_once_with()
+
+    def test_failed_close_resumes_selected_tab_and_ignores_old_completion(self):
+        root = self._tk_root()
+        completions = []
+        first, second, third = mock.Mock(), mock.Mock(), mock.Mock()
+        first.shutdown_shared_queue = lambda *, on_complete: completions.append(on_complete)
+        second.shutdown_shared_queue = mock.Mock(side_effect=[RuntimeError("busy"), None])
+        module = mock.Mock()
+        module.App.side_effect = [first, second, third]
+        with mock.patch.object(self.launcher, "load_tool_module", return_value=module), \
+                mock.patch.object(self.launcher, "shutdown_process_supervisor", return_value={}) as supervisor:
+            owner = self.launcher.IntegratedApp(root)
+            root.update_idletasks()
+            owner.select_tab(1)
+            root.update_idletasks()
+            owner.select_tab(2)
+            owner.close()
+            self.assertFalse(owner._closing)
+            root.update_idletasks()
+            self.assertIs(owner.apps[2], third)
+            self.assertEqual(owner.load_states, ["loaded"] * 3)
+            owner.close()
+            completions[0]()
+            supervisor.assert_not_called()
+            completions[1]()
+            supervisor.assert_called_once()
+            for tool in (first, second, third):
+                tool.persist_config.assert_called_once_with()
+
+    def test_close_during_constructor_includes_that_tool_in_shutdown(self):
+        root = self._tk_root()
+        tool = mock.Mock()
+        module = mock.Mock()
+
+        def construct(_tab):
+            owner.close()
+            self.assertTrue(root.winfo_exists())
+            return tool
+
+        module.App.side_effect = construct
+        with mock.patch.object(self.launcher, "load_tool_module", return_value=module), \
+                mock.patch.object(self.launcher, "shutdown_process_supervisor", return_value={}) as supervisor:
+            owner = self.launcher.IntegratedApp(root)
+            root.update_idletasks()
+            tool.shutdown_shared_queue.assert_called_once_with()
+            tool.persist_config.assert_called_once_with()
+            supervisor.assert_called_once()
+
+    def test_failed_tab_retries_once_and_retains_normal_lazy_loading(self):
+        root = self._tk_root()
+        module = mock.Mock()
+        tool = mock.Mock()
+        module.App.side_effect = [RuntimeError("first load failed"), tool]
+        with mock.patch.object(self.launcher, "load_tool_module", return_value=module), \
+                mock.patch.object(self.launcher, "record_error"), \
+                mock.patch.object(self.launcher, "shutdown_process_supervisor", return_value={}):
+            owner = self.launcher.IntegratedApp(root)
+            root.update_idletasks()
+            self.assertEqual(owner.load_states, ["failed", "pending", "pending"])
+            owner.retry(0)
+            timer = owner._load_after_ids[0]
+            owner.retry(0)
+            self.assertEqual(owner._load_after_ids, {0: timer})
+            root.update_idletasks()
+            self.assertIs(owner.apps[0], tool)
+            self.assertEqual(owner.load_states, ["loaded", "pending", "pending"])
+            self.assertEqual(module.App.call_count, 2)
+            owner.close()
+
     def test_integrated_close_fails_closed_when_tool_shutdown_cannot_start(self):
         class Root:
             def __init__(self):
@@ -605,6 +725,9 @@ class IntegratedLauncherTests(unittest.TestCase):
         owner = object.__new__(self.launcher.IntegratedApp)
         owner.root = root
         owner.apps = {0: FailingApp()}
+        owner._closing = False
+        owner._load_after_ids = {}
+        owner.load_states = ["loaded"]
         owner.find_dialog = None
         owner.status_var = Status()
 
