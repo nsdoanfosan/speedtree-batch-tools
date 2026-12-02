@@ -1268,67 +1268,48 @@ class App:
                         f"{target}←{source}" if source else f"{target}(독립)"
                         for target, source in mapping.items()
                     ]
-                    delta = {
-                        "missing": 0, "master_sync": 0, "missing_bases": 0,
-                        "target_local": 0,
-                        "remove": 0,
-                        "missing_details": [], "master_sync_details": [],
-                        "target_local_details": [],
-                        "remove_details": [],
-                    }
+                    delta = {}
                     risk = {}
+                    current_target_hash = None
+                    analysis_note = ""
                     if fast:
                         structure = "연결됨"
-                        current_target_hash = None
-                    elif prepared_followers is not None:
-                        prepared = prepared_followers.get(
-                            (str(folder), master, name),
-                            {"error": "준비된 분석 결과 없음"},
-                        )
-                        if prepared.get("error"):
-                            structure = "검사 실패"
-                            current_target_hash = None
-                        else:
-                            delta = prepared["delta"]
-                            current_target_hash = prepared[
-                                "current_target_hash"
-                            ]
-                            if delta.get("mapping_errors"):
-                                structure = "매핑 오류"
-                            elif delta["missing"] or delta.get("remove"):
-                                structure = (
-                                    "마스터→자식 반영 "
-                                    f"{delta['missing']} · 초과삭제 {delta.get('remove', 0)}"
-                                )
-                            else:
-                                structure = "동일"
-                            risk = delta.get("scale_risk") or {}
-                            if risk.get("level") == "blocked":
-                                structure = f"⚠ 크기 {risk['ratio']:.2f}배 · " + structure
-                            elif risk.get("level") == "warning":
-                                structure = f"△ 크기 {risk['ratio']:.2f}배 · " + structure
+                        analysis_note = "‘폴더 다시 검사’를 누르면 마스터와 자식의 구조를 비교합니다."
                     else:
-                        try:
-                            delta, current_target_hash = self.cached_follower_analysis(
-                                folder / master, folder / name, mapping,
+                        if prepared_followers is not None:
+                            prepared = prepared_followers.get(
+                                (str(folder), master, name),
+                                {"error": "준비된 분석 결과 없음"},
                             )
-                            if delta.get("mapping_errors"):
-                                structure = "매핑 오류"
-                            elif delta["missing"] or delta.get("remove"):
-                                structure = (
-                                    "마스터→자식 반영 "
-                                    f"{delta['missing']} · 초과삭제 {delta.get('remove', 0)}"
-                                )
+                            if "error" in prepared:
+                                analysis_note = f"구조 검사 실패 · {prepared['error']}"
                             else:
-                                structure = "동일"
-                            risk = delta.get("scale_risk") or {}
-                            if risk.get("level") == "blocked":
-                                structure = f"⚠ 크기 {risk['ratio']:.2f}배 · " + structure
-                            elif risk.get("level") == "warning":
-                                structure = f"△ 크기 {risk['ratio']:.2f}배 · " + structure
-                        except Exception:
+                                delta = prepared["delta"]
+                                current_target_hash = prepared["current_target_hash"]
+                        else:
+                            try:
+                                delta, current_target_hash = self.cached_follower_analysis(
+                                    folder / master, folder / name, mapping,
+                                )
+                            except Exception as exc:
+                                analysis_note = f"구조 검사 실패 · {exc}"
+                        if analysis_note:
                             structure = "검사 실패"
-                            current_target_hash = None
+                        elif delta.get("mapping_errors"):
+                            structure = "매핑 오류"
+                            analysis_note = f"Base 매핑 오류 {delta['mapping_errors']}개 · Base 매핑을 확인하세요."
+                        elif delta["missing"] or delta.get("remove"):
+                            structure = (
+                                "마스터→자식 반영 "
+                                f"{delta['missing']} · 초과삭제 {delta.get('remove', 0)}"
+                            )
+                        else:
+                            structure = "동일"
+                        risk = delta.get("scale_risk") or {}
+                        if risk.get("level") == "blocked":
+                            structure = f"⚠ 크기 {risk['ratio']:.2f}배 · " + structure
+                        elif risk.get("level") == "warning":
+                            structure = f"△ 크기 {risk['ratio']:.2f}배 · " + structure
                     last_hash = follower.get("last_master_hash")
                     if fast:
                         follower_status = (
@@ -1336,6 +1317,8 @@ class App:
                             if follower.get("last_sync")
                             else "미실행"
                         )
+                    elif analysis_note:
+                        follower_status = "확인 불가"
                     elif follower.get("last_sync") and last_hash != signature:
                         follower_status = "마스터 변경"
                     elif follower.get("last_sync") and delta.get("remove"):
@@ -1361,6 +1344,7 @@ class App:
                         "kind": "spm", "folder": folder, "file": name,
                         "role": "follower", "group": group, "follower": follower,
                         "master": master,
+                        "analysis_note": analysis_note,
                         "missing_details": delta.get("missing_details") or [],
                         "master_sync_details": delta.get("master_sync_details") or [],
                         "target_local_details": delta.get("target_local_details") or [],
@@ -1664,8 +1648,12 @@ class App:
             return
         missing = item.get("missing_details") or []
         remove = item.get("remove_details") or []
+        analysis_note = item.get("analysis_note")
+        if analysis_note:
+            self.delta_box.insert("end", analysis_note + "\n", "muted")
         if not missing and not remove:
-            self.delta_box.insert("end", "구조 차이 없음 — 마스터와 자식의 관리 대상 구조가 같습니다.", "muted")
+            if not analysis_note:
+                self.delta_box.insert("end", "구조 차이 없음 — 마스터와 자식의 관리 대상 구조가 같습니다.", "muted")
             self.delta_box.configure(state="disabled")
             return
 
