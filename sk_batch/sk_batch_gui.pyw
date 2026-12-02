@@ -2348,6 +2348,7 @@ class App:
         root.title("SK Vegetation Batch — 검사 → Assembly → Unreal")
         root.geometry("1460x840")
         self._build_ui()
+        self.root_var.trace_add("write", self._root_path_edited)
         self._restore_latest_retry_progress()
         self.root.after(100, self._drain_ui_queue)
         self.root.after(1000, self._refresh_retry_liveness)
@@ -3111,8 +3112,15 @@ class App:
                     generation, result, error = payload
                     if generation != self._scan_generation:
                         continue
+                    if self._requested_scan_root != _normalized_path(self.root_var.get()):
+                        self.scan_worker = None
+                        self.progress_var.set("루트 변경 · 새 목록을 스캔하세요")
+                        self._set_scan_controls(False)
+                        continue
                     if error is not None:
                         self.scan_worker = None
+                        if getattr(self, "_listed_scan_root", None) != _normalized_path(self.root_var.get()):
+                            self._clear_scan_rows()
                         self.log(f"스캔 실패: {error}")
                         self.progress_var.set("스캔 실패")
                         self._set_scan_controls(False)
@@ -3211,19 +3219,39 @@ class App:
         ))
 
     def _set_scan_controls(self, scanning):
-        state = "disabled" if scanning else "normal"
-        for name in (
-            "btn_check", "btn_blender", "btn_push",
-            "btn_retry_failed", "btn_all",
-            "btn_pick_root", "btn_scan", "btn_select_all", "btn_clear_all",
-            "btn_recent_24h",
-        ):
-            button = getattr(self, name, None)
-            if button is not None:
-                button.configure(state=state)
-        root_entry = getattr(self, "root_entry", None)
-        if root_entry is not None:
-            root_entry.configure(state=state)
+        self._inventory_scan_active = scanning
+        self._set_batch_queue_controls(getattr(self, "_batch_controls_active", False))
+
+    def _clear_scan_rows(self):
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self.items.clear()
+        self.folder_rows = {}
+        self.row_copy_paths = {}
+        self._table_full_values = {}
+
+    def _root_path_edited(self, *_):
+        listed_root = getattr(self, "_listed_scan_root", None)
+        if listed_root is None or _normalized_path(self.root_var.get()) == listed_root:
+            return
+        if self.items:
+            self._scan_checked_paths = self._checked_scan_paths()
+            self._clear_scan_rows()
+        if getattr(self, "_initial_live_status_generation", None) is not None:
+            self._scan_generation += 1
+            self._initial_live_status_generation = None
+            self._set_scan_controls(False)
+        self.progress_var.set("루트 변경 · 새 목록을 스캔하세요")
+
+    def _checked_scan_paths(self):
+        if not self.items:
+            return getattr(self, "_scan_checked_paths", None)
+        if self.checked_rows.armed:
+            return None
+        return {
+            _normalized_path(item["spm"])
+            for item in self.items.values() if item["checked"]
+        }
 
     def scan(self, prepared=None, generation=None):
         live_audit = hasattr(getattr(self, "root", None), "after")
@@ -3235,7 +3263,8 @@ class App:
             # Queue boundaries do not: the memo itself re-fingerprints all
             # inputs and live artifacts before any reuse.
             self._reset_cluster_receipt_refresh_memo()
-            root = self.root_var.get()
+            root = os.path.abspath(self.root_var.get())
+            self._requested_scan_root = _normalized_path(root)
             self.cfg = self._collect_cfg()
             self.cfg["root"] = root
             save_config(self.cfg)
@@ -3269,21 +3298,15 @@ class App:
         # saving its cached rows back to the shared state file.
         with self.state_lock:
             refresh_state(self.state)
-        for iid in self.tree.get_children():
-            self.tree.delete(iid)
-        self.items.clear()
-        if not hasattr(self, "folder_rows"):
-            self.folder_rows = {}
-        else:
-            self.folder_rows.clear()
-        if not hasattr(self, "row_copy_paths"):
-            self.row_copy_paths = {}
-        else:
-            self.row_copy_paths.clear()
-        if not hasattr(self, "_table_full_values"):
-            self._table_full_values = {}
-        else:
-            self._table_full_values.clear()
+        listed_root = _normalized_path(root)
+        checked_paths = None
+        if listed_root == getattr(self, "_listed_scan_root", None):
+            # Only the initial/select-all mode includes newly discovered SPMs.
+            # A rescan must not broaden a checked Assembly, Push or retry request.
+            checked_paths = self._checked_scan_paths()
+        self._listed_scan_root = listed_root
+        self._scan_checked_paths = checked_paths
+        self._clear_scan_rows()
         cluster_sources = [
             row
             for row in (prepared.get("cluster_sources") or [])
@@ -3390,7 +3413,7 @@ class App:
                 ),
                 "source_read_only": source_read_only,
                 "blend_path": blend_path_for(spm),
-                "checked": True,
+                "checked": checked_paths is None or _normalized_path(spm) in checked_paths,
                 "wind_override": wind_override,
                 "live_texture_paths": cached_texture_paths,
                 "live_status_signature": cached_live_signature,
@@ -3430,6 +3453,8 @@ class App:
             )
             self.row_copy_paths[iid] = [spm]
         self.checked_rows.sync_after_reload()
+        if checked_paths is not None:
+            self.checked_rows.armed = False
         save_state(self.state)
         self.log(
             f"스캔 완료: SK SPM {len(spms)}개. "
@@ -4257,6 +4282,7 @@ class App:
 
     def _set_all(self, checked):
         self.checked_rows.set_all(checked)
+        self._scan_checked_paths = None if checked else set()
 
     def _set_temporary_cluster_without_assembly_push_rows(self):
         """Check only owners that have cluster sources but no Assembly output."""
@@ -4524,6 +4550,9 @@ class App:
         # Action and selection controls stay enabled so another request can be
         # captured and queued. Root replacement/rescan would invalidate the
         # visible inventory, so only those controls are frozen.
+        self._batch_controls_active = active
+        scanning = getattr(self, "_inventory_scan_active", False)
+        active = active or bool(getattr(self, "_retry_planning_workers", ()))
         for name in (
             "btn_check", "btn_blender", "btn_push",
             "btn_waiting_import",
@@ -4532,14 +4561,14 @@ class App:
         ):
             button = getattr(self, name, None)
             if button is not None:
-                button.configure(state="normal")
+                button.configure(state="disabled" if scanning else "normal")
         for name in ("btn_pick_root", "btn_scan"):
             button = getattr(self, name, None)
             if button is not None:
-                button.configure(state="disabled" if active else "normal")
+                button.configure(state="disabled" if active or scanning else "normal")
         root_entry = getattr(self, "root_entry", None)
         if root_entry is not None:
-            root_entry.configure(state="disabled" if active else "normal")
+            root_entry.configure(state="disabled" if active or scanning else "normal")
         stop = getattr(self, "btn_stop", None)
         if stop is not None:
             stop.configure(state="normal" if active else "disabled")
@@ -8397,15 +8426,15 @@ class App:
             raise RuntimeError(
                 "retry planning commit must run on the Tk owner thread"
             )
-        current = threading.current_thread()
-        workers = getattr(self, "_retry_planning_workers", None)
-        if isinstance(workers, set):
-            finished_workers = {
-                worker for worker in workers if not worker.is_alive()
-            }
-            workers.difference_update(finished_workers)
-            workers.discard(current)
         tracker = plan.get("tracker")
+        workers = getattr(self, "_retry_planning_workers", None)
+        if workers and tracker is not None:
+            # A finished thread may still have its ready event pending in Tk.
+            # Release only the request whose immutable result is being committed.
+            workers.difference_update({
+                worker for worker in workers
+                if worker.retry_progress_run_id == tracker.run_id
+            })
         self._production_source_revision_precheck()
         error = plan.get("error")
         if self.stop_flag.is_set() and tracker is not None:
@@ -8421,6 +8450,10 @@ class App:
         if tracker is not None and not tracker.claim_planning_commit():
             # A duplicate ready event, cooperative cancellation, or restored
             # terminal receipt must never enqueue the same immutable plan.
+            if not getattr(self, "active_batch_job", None) and not getattr(
+                self, "pending_batch_jobs", ()
+            ):
+                self._set_batch_queue_controls(False)
             return None
         if plan.get("_planning_cache_reused"):
             with self.state_lock:
