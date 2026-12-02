@@ -4514,6 +4514,58 @@ class GuiLabelTests(unittest.TestCase):
             {"a1": True, "a2": True, "b1": False},
         )
 
+    def test_mixed_folder_and_spm_clicks_preserve_exact_targets_on_reload(self):
+        app = self.gui.App.__new__(self.gui.App)
+        app.cfg = {}
+        app.items = {}
+        app.row_copy_paths = {}
+        app._display_only_snapshot = True
+        app.tree = mock.Mock()
+        app.tree.get_children.return_value = ()
+        app.tree.identify_row.side_effect = lambda y: y
+        app.tree.identify_region.return_value = "tree"
+        app.checked_rows = self.gui.CheckedRowController(app.items, app._redraw_checked_row)
+
+        def display(folders):
+            items = []
+            for folder, names in folders.items():
+                item = app._initial_inventory_item(folder)
+                item["target_spm_statuses"] = [
+                    {"mesh_name": name, "source_spm": str(Path(folder) / (name + ".spm")),
+                     "status": "needs_sk"} for name in names
+                ]
+                items.append(item)
+            app.report = {"items": items}
+            app.populate()
+
+        def click(iid):
+            app._on_click(mock.Mock(x=0, y=iid))
+
+        def selected():
+            return {entry["mesh"] for entry in app.target_items.values() if entry["checked"]}
+
+        inventory = {"A": ["A1", "A2"], "B": ["B1", "B2"], "C": []}
+        display(inventory)
+        app._set_all(True)
+        click("B")
+        self.assertEqual(selected(), {"B1", "B2"})
+        self.assertFalse(app.items["C"]["checked"])
+
+        app._set_all(True)
+        click("A::target::1")
+        self.assertEqual(selected(), {"A2"})
+        self.assertFalse(app.items["C"]["checked"])
+        click("B")
+        self.assertEqual(selected(), {"A2", "B1", "B2"})
+        display(inventory)
+        self.assertEqual(selected(), {"A2", "B1", "B2"})
+
+        display({"A": ["A1"]})
+        self.assertEqual(selected(), set())
+        app._set_all(True)
+        display(inventory)
+        self.assertEqual(selected(), {"A1"})
+
     def test_folder_row_exposes_concrete_spm_paths_for_copy(self):
         item = {
             "target_spm_statuses": [
