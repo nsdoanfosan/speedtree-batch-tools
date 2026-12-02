@@ -299,8 +299,9 @@ def load_native_export_receipt(path, *, source_spm=None):
             "source_bone_id": source_bone_id,
             "vertex_ranges": checked_ranges,
         }
-        if row.get("node_guid"):
-            checked["node_guid"] = _guid(row.get("node_guid"), "node GUID")
+        node_guid = row.get("node_guid")
+        if node_guid:
+            checked["node_guid"] = _guid(node_guid, "node GUID")
             if row.get("parent_guid"):
                 checked["parent_guid"] = _guid(
                     row.get("parent_guid"), "parent GUID"
@@ -317,13 +318,33 @@ def load_native_export_receipt(path, *, source_spm=None):
                     row.get("authored_tangent_native_unit"),
                     "authored node tangent",
                 )
+        # Assembly can also resolve owners without a GUID from their vertex ranges.
+        authored_influences = row.get("authored_position_influences")
+        if node_guid or authored_influences:
             influences = []
-            for influence in row.get("authored_position_influences") or []:
+            for influence in authored_influences or []:
                 try:
                     weight = float(influence.get("weight"))
-                    mapping_bone_id = int(influence.get("bone_id"))
-                except (AttributeError, TypeError, ValueError) as exc:
+                    mapping_bone_id = influence.get("bone_id")
+                    if type(mapping_bone_id) is not int:
+                        if isinstance(mapping_bone_id, bool) or (
+                            isinstance(mapping_bone_id, float)
+                            and not mapping_bone_id.is_integer()
+                        ):
+                            raise NativeReceiptError(
+                                "native influence bone_id must be an integer"
+                            )
+                        mapping_bone_id = int(mapping_bone_id)
+                except (AttributeError, TypeError, ValueError, OverflowError) as exc:
                     raise NativeReceiptError("native influence is invalid") from exc
+                # Older receipts can identify an influence solely by its cluster name.
+                if (
+                    "native_root" in influence
+                    and influence["native_root"] is not (mapping_bone_id == 0)
+                ):
+                    raise NativeReceiptError(
+                        "native influence native_root must be a boolean matching bone_id == 0"
+                    )
                 cluster_name = str(
                     influence.get("exported_cluster_name") or ""
                 )
@@ -331,13 +352,7 @@ def load_native_export_receipt(path, *, source_spm=None):
                     not math.isfinite(weight)
                     or weight <= 0.0
                     or influence.get("mapping_node") != "start"
-                    or (
-                        not cluster_name
-                        and not (
-                            mapping_bone_id == 0
-                            and influence.get("native_root") is True
-                        )
-                    )
+                    or (not cluster_name and influence.get("native_root") is not True)
                 ):
                     raise NativeReceiptError("native influence identity is incomplete")
                 influences.append({
