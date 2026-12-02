@@ -26,10 +26,11 @@ import re
 import statistics
 import subprocess
 import sys
+import threading
 from array import array
 from contextlib import contextmanager
 from copy import deepcopy
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
@@ -459,6 +460,10 @@ def _load_reusable_assembly_manifest(
     manifest_path,
     input_signature,
     _current_full_fbx,
+    *,
+    native_receipt=None,
+    native_receipt_sha256=None,
+    skeleton=None,
 ):
     """Return an exact artifact cache hit; every miss simply rebuilds."""
 
@@ -497,10 +502,18 @@ def _load_reusable_assembly_manifest(
             return None
         if not all(_recorded_file_exists(record) for record in external_records):
             return None
+        if native_receipt is not None:
+            if (candidate.get("final_skeleton") or {}).get("bones") != skeleton["bones"]:
+                return None
+            checked = _validate_materialized_native_roots(
+                candidate, native_receipt=native_receipt, native_receipt_sha256=native_receipt_sha256,
+            )
+            if checked["status"] != "verified_with_pinned_receipt":
+                return None
         candidate["manifest"] = file_fingerprint(path)
         candidate["cache_reused"] = True
         return candidate
-    except (OSError, TypeError, ValueError, KeyError):
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, IndexError, ClusterAssemblyBuildError):
         return None
 
 
@@ -2063,6 +2076,178 @@ def validate_normalized_prototype_unit_contract(manifest):
     }
 
 
+_VERIFIED_NATIVE_ROOT_BINDINGS = OrderedDict()
+_NATIVE_ROOT_CACHE_LOCK = threading.Lock()
+
+
+def _check_pinned_native_receipt(path, sha256, skeleton, bindings, native_receipt):
+    from speedtree_native_receipt import NativeReceiptFingerprintMismatch
+
+    # Keep only digest keys. Retaining parsed receipts or the queried vertex
+    # arrays for an entire fleet would dwarf the cost of checking a warm row.
+    bindings_digest = _sha256_bytes(_canonical_json(bindings).encode())
+    key = (path, sha256, skeleton["sha256"], bindings_digest)
+    with _NATIVE_ROOT_CACHE_LOCK:
+        previously_checked = key in _VERIFIED_NATIVE_ROOT_BINDINGS
+        if previously_checked:
+            _VERIFIED_NATIVE_ROOT_BINDINGS.move_to_end(key)
+    if previously_checked:
+        if native_receipt is None and file_fingerprint(path).get("sha256") != sha256:
+            raise NativeReceiptFingerprintMismatch("the historical native receipt has changed")
+        return
+    receipt = native_receipt
+    if receipt is None:
+        vertices_by_geometry = {}
+        for geometry, vertices, _, _ in bindings:
+            vertices_by_geometry.setdefault(geometry, set()).update(vertices)
+        receipt = load_native_export_receipt(
+            path, expected_sha256=sha256, skeleton_bones=skeleton["bones"],
+            materialized_vertices_by_geometry=vertices_by_geometry,
+        )
+    index = build_exact_native_receipt_index(receipt)
+    root_name = skeleton["bones"][0]["name"]
+    for geometry, vertices, owner, weights in bindings:
+        row = exact_generated_instance(receipt, geometry, vertices, receipt_index=index)
+        if vertices != row["matched_native_vertex_indices"] or owner != _materialized_owner_identity(row):
+            raise NativeReceiptError("materialized binding identifies a different native owner")
+        if not row.get("authored_position_influences"):
+            raise NativeReceiptError("materialized binding has no source anchor influences")
+        native_weights = [
+            (root_name if item["bone_id"] == 0 else item["exported_cluster_name"], item["weight"])
+            for item in row["authored_position_influences"]
+        ]
+        if native_weights != weights:
+            raise NativeReceiptError("materialized bone weights differ from their native owner's weights")
+    with _NATIVE_ROOT_CACHE_LOCK:
+        _VERIFIED_NATIVE_ROOT_BINDINGS[key] = True
+        if len(_VERIFIED_NATIVE_ROOT_BINDINGS) > 256:
+            _VERIFIED_NATIVE_ROOT_BINDINGS.popitem(last=False)
+
+
+def _materialized_owner_identity(source):
+    fields = ("native_instance_id", "source_bone_id", "node_guid", "parent_guid", "generator_guid")
+    return tuple(source.get(field) for field in fields)
+
+
+def _materialized_native_receipt_status(
+    record, skeleton, bindings, native_receipt, native_receipt_sha256,
+):
+    from speedtree_native_receipt import NativeReceiptFingerprintMismatch
+
+    path = record.get("path")
+    sha256 = record.get("sha256")
+    if native_receipt is not None and (not native_receipt_sha256 or native_receipt_sha256 != sha256):
+        raise ClusterAssemblyBuildError("cached manifest refers to a different native receipt")
+    if not path or not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha256):
+        return "materialized_only_source_mapping_unavailable"
+    try:
+        _check_pinned_native_receipt(path, sha256.lower(), skeleton, bindings, native_receipt)
+    except (OSError, NativeReceiptFingerprintMismatch):
+        # The current receipt belongs to a different export. The old source
+        # ID/flag pairs cannot be recovered from the materialized weights.
+        return "materialized_only_source_mapping_unavailable"
+    except NativeReceiptError as exc:
+        if isinstance(exc.__cause__, OSError):
+            return "materialized_only_source_mapping_unavailable"
+        raise ClusterAssemblyBuildError(f"materialized native receipt is invalid: {exc}") from exc
+    return "verified_with_pinned_receipt"
+
+
+def _validate_materialized_native_roots(manifest, *, native_receipt=None, native_receipt_sha256=None):
+    """Check the saved binding itself even if its authoring files have moved."""
+    contract = manifest.get("attachment_bone_contract") or {}
+    if not isinstance(contract, dict):
+        raise ClusterAssemblyBuildError("invalid materialized native attachment contract")
+    if contract.get("policy") != "native_modeler_runtime_receipt_v5_exact_pose_skeleton_index_zero":
+        return {"status": "not_applicable"}
+
+    skeleton, by_name = _skeleton_maps(manifest.get("final_skeleton") or {})
+    root_name = skeleton["bones"][0]["name"]
+    record = contract.get("receipt") or {}
+    if not isinstance(record, dict):
+        raise ClusterAssemblyBuildError("invalid materialized native receipt identity")
+    evidence = contract.get("native_root_evidence")
+    captured_bones = set()
+    if evidence is not None:
+        from speedtree_native_receipt import validate_native_root_mappings
+
+        if (
+            not isinstance(evidence, dict)
+            or type(evidence.get("version")) is not int
+            or evidence["version"] != 1
+            or not isinstance(record.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", record["sha256"])
+            or evidence.get("receipt_sha256") != record["sha256"]
+            or evidence.get("skeleton_sha256") != skeleton["sha256"]
+        ):
+            raise ClusterAssemblyBuildError("embedded native root evidence identities do not match")
+        try:
+            validate_native_root_mappings(evidence.get("mappings"), skeleton["bones"])
+        except NativeReceiptError as exc:
+            raise ClusterAssemblyBuildError(f"invalid embedded native root evidence: {exc}") from exc
+        captured_bones = {
+            root_name if row["native_root"] else row["exported_cluster_name"]
+            for row in evidence["mappings"]
+        }
+
+    bindings = []
+    for part in manifest["parts"]:
+        for binding in part.get("bindings") or ():
+            source = binding.get("bone_influence_source") or {}
+            influences = binding.get("bone_influences") or ()
+            if (
+                not isinstance(source, dict)
+                or not isinstance(influences, list)
+                or not influences
+                or not all(isinstance(row, dict) for row in influences)
+            ):
+                raise ClusterAssemblyBuildError("invalid materialized native binding")
+            names = [row.get("bone") for row in influences]
+            if any(not isinstance(name, str) or name not in by_name for name in names):
+                raise ClusterAssemblyBuildError(
+                    "materialized native binding has missing or unknown Skeleton bones"
+                )
+            uses_root = root_name in names
+            resolution = "exact_native_fbx_skeleton_index_zero" if uses_root else "not_required"
+            if (
+                source.get("native_root_resolution") != resolution
+                or source.get("native_root_bone") != (root_name if uses_root else "")
+            ):
+                raise ClusterAssemblyBuildError(
+                    "materialized native root evidence disagrees with the bound Skeleton bones"
+                )
+            weights = [(row["bone"], row.get("weight")) for row in influences]
+            if any(type(w) not in (float, int) or not math.isfinite(w) or w <= 0 for _, w in weights):
+                raise ClusterAssemblyBuildError("invalid materialized native bone weight")
+            if evidence is not None:
+                captured_weight = source.get("native_id_zero_weight")
+                root_weight = sum(weight for name, weight in weights if name == root_name)
+                if (
+                    type(captured_weight) not in (float, int)
+                    or captured_weight != root_weight
+                    or not captured_bones.issuperset(names)
+                ):
+                    raise ClusterAssemblyBuildError("materialized root weight differs from embedded native evidence")
+            geometry = source.get("geometry_ordinal")
+            vertices = source.get("native_vertex_indices")
+            if (
+                type(geometry) is not int or geometry < 0
+                or not isinstance(vertices, list) or not vertices
+                or any(type(i) is not int or i < 0 for i in vertices)
+            ):
+                raise ClusterAssemblyBuildError("materialized binding has invalid native vertex identity")
+            bindings.append((
+                geometry, vertices, _materialized_owner_identity(source), weights,
+            ))
+
+    source_status = _materialized_native_receipt_status(
+        record, skeleton, bindings, native_receipt, native_receipt_sha256,
+    )
+    if evidence is not None and source_status == "materialized_only_source_mapping_unavailable":
+        source_status = "verified_with_embedded_native_mapping"
+    return {"status": source_status, "checked_binding_count": len(bindings)}
+
+
 def validate_manifest_artifacts(manifest):
     """Validate only materialized files consumed by export or Unreal import.
 
@@ -2086,6 +2271,7 @@ def validate_manifest_artifacts(manifest):
     normalized_contract = validate_normalized_prototype_unit_contract(manifest)
     _validate_public_export_names(manifest)
     checked = {
+        "native_root_validation": _validate_materialized_native_roots(manifest),
         "normalized_prototype_unit_contract": normalized_contract,
         "full_fbx": validate_file_fingerprint(
             manifest.get("full_fbx"), "Full SK FBX"
@@ -6262,11 +6448,12 @@ def build_blender_assembly_inputs(
             manifest_path,
             build_input_signature,
             full_fingerprint_before,
+            native_receipt=native_receipt,
+            native_receipt_sha256=native_receipt_fingerprint["sha256"],
+            skeleton=snapshot,
         )
     if reusable_manifest is not None:
-        recorded_snapshot = reusable_manifest.get("final_skeleton") or {}
-        if recorded_snapshot.get("bones") == snapshot["bones"]:
-            return reusable_manifest
+        return reusable_manifest
     skeleton_by_name = {row["name"]: row for row in snapshot["bones"]}
     # Exact attachment lookup is per rendered component, but final skeleton
     # identity is immutable for the whole build. Willow-class assets can have
