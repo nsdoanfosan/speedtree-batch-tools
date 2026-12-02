@@ -3233,6 +3233,18 @@ def set_independent(manifest: dict, filenames: list[str]) -> dict:
     return manifest
 
 
+def validate_follower_selection(manifest: dict, filenames: set[str]) -> None:
+    for group in manifest.get("groups", []):
+        children = group.get("followers") or []
+        master = group.get("master")
+        if master in filenames and children:
+            raise SyncError(
+                f"{master}에는 연결된 자식이 {len(children)}개 있습니다. "
+                "자식의 기존 매핑을 보존하려면 먼저 각 자식을 다른 마스터에 "
+                "재연결하거나 독립으로 지정한 뒤 다시 시도하세요."
+            )
+
+
 def assign_follower(
     manifest: dict,
     master: str,
@@ -3240,10 +3252,11 @@ def assign_follower(
     base_map: dict[str, str | None],
     confirmed: bool = True,
 ) -> dict:
+    if filename == master:
+        raise SyncError(f"마스터를 자신의 자식으로 연결할 수 없습니다: {master}")
+    group = find_group(manifest, master)
+    validate_follower_selection(manifest, {filename})
     _remove_relation(manifest, filename)
-    group = next((item for item in manifest.get("groups", []) if item.get("master") == master), None)
-    if group is None:
-        raise SyncError(f"마스터가 설정에 없습니다: {master}")
     group.setdefault("followers", []).append({
         "file": filename,
         "base_map": base_map,
@@ -3323,6 +3336,15 @@ def scan_exact_folders(
     return folders
 
 
+def is_board_folder(root: Path, folder: Path) -> bool:
+    """A board includes its root and eligible immediate child folders."""
+    return folder == root or (
+        folder.parent == root
+        and folder.name.casefold() != "cluster"
+        and folder.name.casefold() not in SKIP_DIRS
+    )
+
+
 def scan_tree_folders(
     root: Path,
     sk_only: bool = False,
@@ -3333,16 +3355,11 @@ def scan_tree_folders(
     root = Path(root)
     if not root.is_dir():
         raise SyncError(f"나무 루트 폴더가 없습니다: {root}")
-    skipped = {item.casefold() for item in SKIP_DIRS}
     candidates = [root]
     try:
         candidates.extend(
             path for path in root.iterdir()
-            if (
-                path.is_dir()
-                and path.name.casefold() not in skipped
-                and path.name.casefold() != "cluster"
-            )
+            if path.is_dir() and is_board_folder(root, path)
         )
     except OSError as exc:
         raise SyncError(f"나무 루트를 읽을 수 없습니다: {root}") from exc

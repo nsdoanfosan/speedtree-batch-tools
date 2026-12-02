@@ -142,6 +142,70 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
         )
         self.assertFalse(app._start_job.call_args.kwargs["shared_queue"])
 
+    def test_cancelled_base_mapping_discards_all_pending_relationships(self):
+        app = GUI.App.__new__(GUI.App)
+        app.root = mock.Mock()
+        app.status_var = mock.Mock()
+        app._start_job = mock.Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            master = "SK_main.spm"
+            manifest = GUI.engine.default_manifest()
+            GUI.engine.set_master(manifest, master)
+            GUI.engine.save_manifest(folder, manifest)
+            items = [
+                {"folder": folder, "file": name}
+                for name in ("SK_one.spm", "SK_two.spm", "SK_three.spm")
+            ]
+            for promote in (False, True):
+                with self.subTest(promote=promote), mock.patch.object(
+                    GUI.engine.SPMDocument, "from_path"
+                ), mock.patch.object(
+                    GUI.engine, "source_base_categories", return_value={}
+                ), mock.patch.object(
+                    GUI.engine, "suggest_base_map", return_value={"Leaf": "Leaf"}
+                ), mock.patch.object(
+                    GUI, "BaseMapDialog", side_effect=[
+                        mock.Mock(result={"Leaf": "Leaf"}),
+                        mock.Mock(result=None),
+                        mock.Mock(result={"Leaf": "Leaf"}),
+                    ]
+                ) as dialog:
+                    app.connect_followers_to_master(
+                        items, "SK_new.spm" if promote else master,
+                        promote_master=promote,
+                    )
+                    self.assertEqual(dialog.call_count, 2)
+                    app._start_job.assert_not_called()
+
+    def test_queued_group_changes_stop_before_master_promotion(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            source, destination = "SK_source.spm", "SK_destination.spm"
+            app = GUI.App.__new__(GUI.App)
+            app.root = mock.Mock()
+            app._start_job = mock.Mock()
+            with mock.patch.object(GUI.engine.SPMDocument, "from_path"), mock.patch.object(
+                GUI.engine, "source_base_categories", return_value={}
+            ), mock.patch.object(
+                GUI.engine, "suggest_base_map", return_value={}
+            ), mock.patch.object(GUI, "BaseMapDialog", return_value=mock.Mock(result={})):
+                app.connect_followers_to_master(
+                    [{"folder": folder, "file": source}], destination, promote_master=True
+                )
+            for owner, message in ((source, "자식이 1개"), (destination, "이미 마스터")):
+                with self.subTest(owner=owner):
+                    manifest = GUI.engine.set_master(GUI.engine.default_manifest(), owner)
+                    GUI.engine.assign_follower(manifest, owner, "SK_child.spm", {})
+                    GUI.engine.save_manifest(folder, manifest)
+                    before = (folder / GUI.engine.MANIFEST_NAME).read_bytes()
+                    with mock.patch.object(GUI.engine, "promote_master") as promote:
+                        work = app._start_job.call_args.args[1]
+                        with self.assertRaisesRegex(GUI.engine.SyncError, message):
+                            work(mock.Mock())
+                        promote.assert_not_called()
+                    self.assertEqual((folder / GUI.engine.MANIFEST_NAME).read_bytes(), before)
+
     def test_fast_status_stays_nonblocking_without_running_analysis(self):
         app = GUI.App.__new__(GUI.App)
         app.cached_master_signature = mock.Mock(
@@ -1963,6 +2027,56 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
             showinfo.assert_called_once()
         finally:
             root.destroy()
+
+    def test_selected_folder_refresh_cannot_repopulate_a_superseded_board(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            first = Path(temporary) / "ProjectA"
+            second = Path(temporary) / "ProjectB"
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = GUI.App.__new__(GUI.App)
+                app.root_var = tk.StringVar(root, value=str(first))
+                app.sk_only_var = tk.BooleanVar(root, value=True)
+                app.tree = ttk.Treeview(root)
+                iid = app.tree.insert("", "end", text="SK_A.spm")
+                app.tree.selection_set(iid)
+                app.item_meta = {iid: {"kind": "spm", "folder": first}}
+                app.board = [{"folder": str(first)}]
+                app.board_scope = (first, True)
+                app.refresh_generation = 1
+                app.persist_config = mock.Mock()
+                app._start_job = mock.Mock()
+                app.render_board = mock.Mock()
+                app.status_var = mock.Mock()
+
+                app.refresh_folders([first])
+                old_done = app._start_job.call_args.args[2]
+                app.root_var.set(str(second))
+                app.refresh(fast=True)
+                self.assertEqual(app.selected_items(), [])
+                self.assertEqual(app.tree.get_children(), ())
+                app._start_job.reset_mock()
+                app.refresh_folders([first])  # Old action finishes after the switch.
+                app._start_job.assert_not_called()
+                old_done([{"folder": str(first)}])  # Old scan result also arrives.
+                self.assertEqual(app.board, [])
+                app.render_board.assert_not_called()
+
+                child = second / "Species"
+                app.refresh_folders([
+                    first, second, child, child / "nested",
+                    second / "Cluster", second / GUI.engine.BACKUP_SUBDIR,
+                ])
+                work, done = app._start_job.call_args.args[1:]
+                with mock.patch.object(GUI.engine, "scan_exact_folders", return_value=[
+                    {"folder": str(second)}, {"folder": str(child)}
+                ]) as scan:
+                    done(work(mock.Mock()))
+                self.assertEqual(set(scan.call_args.args[0]), {second, child})
+                self.assertEqual([row["folder"] for row in app.board], [str(second), str(child)])
+            finally:
+                root.destroy()
 
     def test_stale_refresh_generation_is_discarded_without_rendering(self):
         """When refresh() is re-triggered before the first scan finishes,

@@ -1025,6 +1025,13 @@ class App:
         self.persist_config()
         board_root = Path(self.root_var.get().strip())
         sk_only = bool(self.sk_only_var.get())
+        scope = (Path(os.path.abspath(board_root)), sk_only)
+        previous_scope = getattr(self, "board_scope", None)
+        self.board_scope = scope
+        if previous_scope is not None and previous_scope != scope and self.board:
+            self.board = []
+            self.item_meta.clear()
+            self.tree.delete(*self.tree.get_children())
         verify_physical = not fast
         cache_snapshot = {
             "documents": OrderedDict(
@@ -1119,18 +1126,20 @@ class App:
 
     def refresh_folders(self, folders, reveal=None):
         """Refresh only folders changed by the completed selected action."""
-        # Lightweight callers/tests that did not initialize the board still
-        # retain the legacy full-refresh fallback. A real App always has both
-        # fields and therefore uses the selected-folder path below.
-        if not hasattr(self, "sk_only_var") or not hasattr(self, "board"):
+        # Without an initial scan there is no board to update selectively.
+        if not hasattr(self, "board_scope"):
             return self.refresh(reveal=reveal)
+        board_root, sk_only = self.board_scope
+        generation = self.refresh_generation
         targets = sorted(
-            {Path(folder) for folder in folders},
+            {
+                Path(folder) for folder in folders
+                if engine.is_board_folder(board_root, Path(os.path.abspath(folder)))
+            },
             key=lambda path: str(path).casefold(),
         )
         if not targets:
             return None
-        sk_only = bool(self.sk_only_var.get())
 
         def scan(report):
             report = _cancellable_read_progress(report)
@@ -1142,6 +1151,8 @@ class App:
             )
 
         def done(rows):
+            if generation != self.refresh_generation:
+                return
             replacements = {
                 os.path.normcase(str(Path(row["folder"]).absolute())).casefold(): row
                 for row in rows
@@ -1897,8 +1908,14 @@ class App:
                 parent=self.root,
             )
             return
-        source_doc = engine.SPMDocument.from_path(folder / master, full=False)
         manifest = engine.load_manifest(folder)
+        follower_names = {item["file"] for item in items if item["file"] != master}
+        try:
+            engine.validate_follower_selection(manifest, follower_names)
+        except engine.SyncError as exc:
+            messagebox.showinfo("자식 연결", str(exc), parent=self.root)
+            return
+        source_doc = engine.SPMDocument.from_path(folder / master, full=False)
         try:
             group = engine.find_group(manifest, master)
         except Exception:
@@ -1918,28 +1935,33 @@ class App:
             )
             mapping = dialog.result
             if mapping is None:
-                assignments.append(
-                    (item["file"], suggestion, False)
-                )
-            else:
-                assignments.append((item["file"], mapping, True))
+                self.status_var.set("자식 연결 취소")
+                return
+            assignments.append((item["file"], mapping))
         if not assignments and not promote_master:
             return
 
         def apply(report):
             report("자식 관계 manifest 다시 확인 중...", 15)
             if promote_master:
+                # Check queued role changes before promotion writes the target SPM.
+                current = engine.load_manifest(folder)
+                engine.validate_follower_selection(current, follower_names)
+                if any(group.get("master") == master for group in current["groups"]):
+                    raise engine.SyncError(
+                        f"대기 중 {master}가 이미 마스터로 지정되었습니다. "
+                        "폴더를 다시 검사한 뒤 현재 마스터에 연결하세요."
+                    )
                 engine.promote_master(folder, master)
             live_manifest = engine.load_manifest(folder)
             live_group = engine.find_group(live_manifest, master)
             live_group["base_categories"] = categories
-            for name, mapping, confirmed in assignments:
+            for name, mapping in assignments:
                 engine.assign_follower(
                     live_manifest,
                     master,
                     name,
                     mapping,
-                    confirmed=confirmed,
                 )
             engine.save_manifest(folder, live_manifest)
             return {
