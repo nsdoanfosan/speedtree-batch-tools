@@ -4939,6 +4939,9 @@ def _exact_native_attachment_influences(
         "native_instance_id": instance.get("native_instance_id"),
         "source_bone_id": source_bone_id,
         "native_root_bone": native_root_name,
+        "native_id_zero_weight": sum(
+            (float(row["weight"]) for row in authored if row["bone_id"] == 0), 0.0,
+        ),
         "native_root_resolution": native_root_resolution,
         "node_guid": instance.get("node_guid"),
         "parent_guid": instance.get("parent_guid"),
@@ -6227,15 +6230,31 @@ def build_blender_assembly_inputs(
     base_fbx = output / f"{base_export_stem}.fbx"
     manifest_path = output / f"{stem}_cluster_assembly_bindings.json"
     assembly_source_blend = output / f"{stem}_NaniteAssemblySource.blend"
+    if not target_native_receipt_path:
+        raise ClusterAssemblyBuildError("Assembly build has no native SpeedTree runtime receipt")
+    authored_spm_fingerprint = validate_file_fingerprint(
+        handoff.get("spm"), "target SPM exact attachment identity",
+    )
+    snapshot = snapshot_blender_armature(final_armature)
+    native_receipt_fingerprint = file_fingerprint(target_native_receipt_path)
+    if not native_receipt_fingerprint.get("exists"):
+        raise ClusterAssemblyBuildError("Assembly build native SpeedTree runtime receipt is missing")
+    native_root_mappings = []
+    try:
+        native_receipt = load_native_export_receipt(
+            target_native_receipt_path,
+            source_spm=authored_spm_fingerprint["path"],
+            skeleton_bones=snapshot["bones"],
+            expected_sha256=native_receipt_fingerprint["sha256"],
+            root_mappings_out=native_root_mappings,
+        )
+    except NativeReceiptError as exc:
+        raise ClusterAssemblyBuildError(str(exc)) from exc
     build_input_signature = _assembly_build_input_signature(
         handoff,
         full_fingerprint_before,
         file_fingerprint(wind_json_path),
-        (
-            file_fingerprint(target_native_receipt_path)
-            if target_native_receipt_path
-            else None
-        ),
+        native_receipt_fingerprint,
     )
     reusable_manifest = None
     if not force_rebuild:
@@ -6245,10 +6264,10 @@ def build_blender_assembly_inputs(
             full_fingerprint_before,
         )
     if reusable_manifest is not None:
-        return reusable_manifest
-    snapshot = snapshot_blender_armature(final_armature)
-    checked_snapshot, skeleton_by_name = _skeleton_maps(snapshot)
-    snapshot = checked_snapshot
+        recorded_snapshot = reusable_manifest.get("final_skeleton") or {}
+        if recorded_snapshot.get("bones") == snapshot["bones"]:
+            return reusable_manifest
+    skeleton_by_name = {row["name"]: row for row in snapshot["bones"]}
     # Exact attachment lookup is per rendered component, but final skeleton
     # identity is immutable for the whole build. Willow-class assets can have
     # thousands of leaf bindings and bones, so rebuilding this set for every
@@ -6273,10 +6292,6 @@ def build_blender_assembly_inputs(
     all_bindings = []
     role_build_plans = {}
     preserved_render_components = []
-    authored_spm_fingerprint = None
-    native_receipt = None
-    native_receipt_index = None
-    native_receipt_fingerprint = None
     exact_attachment_binding_count = 0
     exact_fbx_attachment_binding_count = 0
     native_clipped_origin_attachment_binding_count = 0
@@ -6295,32 +6310,12 @@ def build_blender_assembly_inputs(
             f"contract, got system={source_unit_system} scale={source_scale_length}"
         )
     try:
-        authored_spm_fingerprint = validate_file_fingerprint(
-            handoff.get("spm"),
-            "target SPM exact attachment identity",
-        )
-        if not target_native_receipt_path:
-            raise ClusterAssemblyBuildError(
-                "Assembly build has no native SpeedTree runtime receipt"
-            )
         try:
-            native_receipt = load_native_export_receipt(
-                target_native_receipt_path,
-                source_spm=authored_spm_fingerprint["path"],
-            )
             native_receipt_index = build_exact_native_receipt_index(
                 native_receipt
             )
         except NativeReceiptError as exc:
             raise ClusterAssemblyBuildError(str(exc)) from exc
-        native_receipt_fingerprint = file_fingerprint(
-            native_receipt["receipt_path"]
-        )
-        if native_receipt_fingerprint.get("exists") is not True:
-            raise ClusterAssemblyBuildError(
-                "native SpeedTree runtime receipt current file is missing: "
-                + str(native_receipt_fingerprint.get("path"))
-            )
         provider_order = sorted(
             roles,
             key=lambda provider_key: (
@@ -6798,6 +6793,7 @@ def build_blender_assembly_inputs(
                                 "native_instance_id",
                                 "source_bone_id",
                                 "native_root_bone",
+                                "native_id_zero_weight",
                                 "native_root_resolution",
                                 "node_guid",
                                 "parent_guid",
@@ -7209,6 +7205,12 @@ def build_blender_assembly_inputs(
             "preserved_render_components": preserved_render_components,
             "placement_contract": placement_contract,
             "attachment_bone_contract": {
+                "native_root_evidence": {
+                    "version": 1,
+                    "receipt_sha256": native_receipt_fingerprint["sha256"],
+                    "skeleton_sha256": snapshot["sha256"],
+                    "mappings": native_root_mappings,
+                },
                 "status": "ready",
                 "policy": (
                     "native_modeler_runtime_receipt_v5_exact_pose_"
