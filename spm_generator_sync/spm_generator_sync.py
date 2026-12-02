@@ -3323,6 +3323,15 @@ def scan_exact_folders(
     return folders
 
 
+def is_board_folder(root: Path, folder: Path) -> bool:
+    """A board includes its root and eligible immediate child folders."""
+    return folder == root or (
+        folder.parent == root
+        and folder.name.casefold() != "cluster"
+        and folder.name.casefold() not in SKIP_DIRS
+    )
+
+
 def scan_tree_folders(
     root: Path,
     sk_only: bool = False,
@@ -3333,16 +3342,11 @@ def scan_tree_folders(
     root = Path(root)
     if not root.is_dir():
         raise SyncError(f"나무 루트 폴더가 없습니다: {root}")
-    skipped = {item.casefold() for item in SKIP_DIRS}
     candidates = [root]
     try:
         candidates.extend(
             path for path in root.iterdir()
-            if (
-                path.is_dir()
-                and path.name.casefold() not in skipped
-                and path.name.casefold() != "cluster"
-            )
+            if path.is_dir() and is_board_folder(root, path)
         )
     except OSError as exc:
         raise SyncError(f"나무 루트를 읽을 수 없습니다: {root}") from exc

@@ -1964,6 +1964,56 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_selected_folder_refresh_cannot_repopulate_a_superseded_board(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            first = Path(temporary) / "ProjectA"
+            second = Path(temporary) / "ProjectB"
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = GUI.App.__new__(GUI.App)
+                app.root_var = tk.StringVar(root, value=str(first))
+                app.sk_only_var = tk.BooleanVar(root, value=True)
+                app.tree = ttk.Treeview(root)
+                iid = app.tree.insert("", "end", text="SK_A.spm")
+                app.tree.selection_set(iid)
+                app.item_meta = {iid: {"kind": "spm", "folder": first}}
+                app.board = [{"folder": str(first)}]
+                app.board_scope = (first, True)
+                app.refresh_generation = 1
+                app.persist_config = mock.Mock()
+                app._start_job = mock.Mock()
+                app.render_board = mock.Mock()
+                app.status_var = mock.Mock()
+
+                app.refresh_folders([first])
+                old_done = app._start_job.call_args.args[2]
+                app.root_var.set(str(second))
+                app.refresh(fast=True)
+                self.assertEqual(app.selected_items(), [])
+                self.assertEqual(app.tree.get_children(), ())
+                app._start_job.reset_mock()
+                app.refresh_folders([first])  # Old action finishes after the switch.
+                app._start_job.assert_not_called()
+                old_done([{"folder": str(first)}])  # Old scan result also arrives.
+                self.assertEqual(app.board, [])
+                app.render_board.assert_not_called()
+
+                child = second / "Species"
+                app.refresh_folders([
+                    first, second, child, child / "nested",
+                    second / "Cluster", second / GUI.engine.BACKUP_SUBDIR,
+                ])
+                work, done = app._start_job.call_args.args[1:]
+                with mock.patch.object(GUI.engine, "scan_exact_folders", return_value=[
+                    {"folder": str(second)}, {"folder": str(child)}
+                ]) as scan:
+                    done(work(mock.Mock()))
+                self.assertEqual(set(scan.call_args.args[0]), {second, child})
+                self.assertEqual([row["folder"] for row in app.board], [str(second), str(child)])
+            finally:
+                root.destroy()
+
     def test_stale_refresh_generation_is_discarded_without_rendering(self):
         """When refresh() is re-triggered before the first scan finishes,
         the stale first scan's result must not overwrite the board with
