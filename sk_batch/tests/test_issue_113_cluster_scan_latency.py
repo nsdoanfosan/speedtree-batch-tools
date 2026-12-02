@@ -17,6 +17,7 @@ sys.path.insert(0, str(REPO_DIR))
 sys.path.insert(0, str(SK_BATCH_DIR))
 
 import sk_common  # noqa: E402
+import cluster_spm_pair_contract as pair_contract  # noqa: E402
 from pcg_st9_texture_batch import cluster_connection_index as connection_index  # noqa: E402
 from pcg_st9_texture_batch import pcg_texture_audit as audit  # noqa: E402
 from pcg_st9_texture_batch.pcg_startup_cache import (  # noqa: E402
@@ -180,6 +181,33 @@ class Issue113ClusterScanTests(unittest.TestCase):
             self.assertEqual(len(changed), 1)
             self.assertEqual(changed[0]["legacy_output_spm"], second_cluster)
             self.assertEqual(changed_metrics["projection_cache_misses"], 1)
+
+    def test_connected_cluster_hashes_each_pair_member_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "Tree"
+            owner, (legacy,) = create_owner(root, 0, sk_count=1, cluster_count=1)
+            canonical = write_connection_spm(legacy.with_name("SK_" + legacy.name))
+            hashed_paths = []
+            sha256_stream = pair_contract._sha256_stream
+
+            def record_hash(handle):
+                hashed_paths.append(Path(handle.name))
+                return sha256_stream(handle)
+
+            patches = self.isolated_caches(Path(temporary) / "cache")
+            with patches[0], patches[1], patches[2], patches[3], patches[4]:
+                with mock.patch.object(pair_contract, "_sha256_stream", record_hash):
+                    rows = sk_common.scan_cluster_spm_sources(root)
+
+            self.assertCountEqual(hashed_paths, [canonical.resolve(), legacy.resolve()])
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["pair_status"], "current")
+            self.assertEqual(rows[0]["authoring_spm"], canonical.resolve())
+            self.assertEqual(rows[0]["legacy_output_spm"], legacy.resolve())
+            self.assertEqual(
+                rows[0]["referenced_by_spms"],
+                (str((owner / "SK_Tree_fixture_00_00.spm").resolve()),),
+            )
 
     def test_texture_existence_is_revalidated_on_projection_cache_hit(self):
         with tempfile.TemporaryDirectory() as temporary:
