@@ -2910,6 +2910,22 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
         self.assertEqual(completed, ["done"])
         app.shared_queue_runtime.shutdown.assert_called_once_with()
 
+    def test_shutdown_after_worker_success_closes_without_error_popup(self):
+        app = GUI.App.__new__(GUI.App)
+        app.root = mock.Mock()
+        app.worker = None
+        app.active_job = {
+            "cancel_event": threading.Event(),
+            "worker_terminal_ok": True,
+            "worker_terminal_payload": {"board": [], "render_analysis": None},
+        }
+        closed = mock.Mock()
+        with mock.patch.object(GUI.messagebox, "showerror") as showerror:
+            app.shutdown_shared_queue(on_complete=closed)
+            app._poll_shutdown_completion()
+        closed.assert_called_once_with()
+        showerror.assert_not_called()
+
     def test_shutdown_surfaces_fail_closed_termination_reason_before_completion(self):
         root = tk.Tk()
         root.withdraw()
@@ -2920,6 +2936,7 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
             app.pending_jobs = deque()
             app.active_job = {
                 "cancel_event": threading.Event(),
+                "worker_terminal_ok": False,
                 "worker_terminal_payload": RuntimeError(
                     "[process_kill_grace_expired] pid=4242"
                 ),

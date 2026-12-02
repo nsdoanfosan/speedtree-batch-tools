@@ -3800,7 +3800,8 @@ class App:
         self._ensure_job_queue_state()
         self._deferred_job_info_flush_scheduled = False
         if (
-            self.active_job is not None
+            self.closing
+            or self.active_job is not None
             or self.pending_jobs
             or not self.deferred_job_infos
         ):
@@ -4131,6 +4132,9 @@ class App:
 
     def _poll_job(self):
         self._ensure_job_queue_state()
+        if self.closing:
+            # The shutdown poll owns the terminal result once the window closes.
+            return
         completed = None
         processed = 0
         output_batch = []
@@ -4537,7 +4541,7 @@ class App:
             if isinstance(active, dict) else None
         )
         if (
-            terminal_payload is not None
+            active is not None and active.get("worker_terminal_ok") is False
             and not isinstance(terminal_payload, engine.SyncCancelled)
             and not getattr(self, "_shutdown_failure_reported", False)
         ):
