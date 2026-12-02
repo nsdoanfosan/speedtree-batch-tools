@@ -4882,6 +4882,13 @@ def _exact_native_attachment_influences(
         )
     native_fbx_root_name = str(skeleton_rows[0]["name"])
     source_bone_id = instance.get("source_bone_id")
+    for influence in authored:
+        cluster_name = influence.get("exported_cluster_name")
+        if cluster_name and (cluster_name == native_fbx_root_name) != influence["native_root"]:
+            raise ClusterAssemblyBuildError(
+                f"{context} native influence and named FBX cluster disagree "
+                "about the index-zero root"
+            )
     missing_exported_bones = sorted({
         str(row.get("exported_cluster_name") or "")
         for row in authored

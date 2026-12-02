@@ -327,24 +327,16 @@ def load_native_export_receipt(path, *, source_spm=None):
                     weight = float(influence.get("weight"))
                     mapping_bone_id = influence.get("bone_id")
                     if type(mapping_bone_id) is not int:
-                        if isinstance(mapping_bone_id, bool) or (
-                            isinstance(mapping_bone_id, float)
-                            and not mapping_bone_id.is_integer()
-                        ):
-                            raise NativeReceiptError(
-                                "native influence bone_id must be an integer"
-                            )
-                        mapping_bone_id = int(mapping_bone_id)
+                        raise NativeReceiptError("native influence bone_id must be an integer")
                 except (AttributeError, TypeError, ValueError, OverflowError) as exc:
                     raise NativeReceiptError("native influence is invalid") from exc
-                # Older receipts can identify an influence solely by its cluster name.
-                if (
-                    "native_root" in influence
-                    and influence["native_root"] is not (mapping_bone_id == 0)
-                ):
+                # Every supported producer writes the flag from this same native ID.
+                if influence.get("native_root") is not (mapping_bone_id == 0):
                     raise NativeReceiptError(
                         "native influence native_root must be a boolean matching bone_id == 0"
                     )
+                if mapping_bone_id != 0 and mapping_bone_id not in bone_ids:
+                    raise NativeReceiptError("native influence bone_id is absent from the receipt")
                 cluster_name = str(
                     influence.get("exported_cluster_name") or ""
                 )
