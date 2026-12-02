@@ -48,15 +48,16 @@ class PCGTextureAuditProductionRevisionTests(unittest.TestCase):
                 from pcg_st9_texture_batch import pcg_texture_audit as from_package
                 from pcg_st9_texture_batch.pcg_cluster_bark_normalization import active_material_ids
                 import blend_source_index
-                from pcg_st9_texture_batch import blend_source_index as packaged_index
+                import pcg_st9_texture_batch.blend_source_index
 
                 assert standalone is packaged is from_package
                 assert active_material_ids is standalone.active_material_ids
                 assert standalone.lookup_blend_source_images is blend_source_index.lookup_blend_source_images
-                assert blend_source_index is packaged_index
+                assert blend_source_index is pcg_st9_texture_batch.blend_source_index
                 manifest.assert_called_once()
             """)
         for route in (
+            "blend_source_index",
             "pcg_texture_audit",
             "pcg_st9_texture_batch.pcg_texture_audit",
             "script",
