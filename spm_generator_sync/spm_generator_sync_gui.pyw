@@ -2819,7 +2819,7 @@ class App:
             f"사전 제외: {len(skipped)}개\n\n"
             "순서: 마스터→자식 데이터 동기화 후 ON Cluster 결과를 재적용합니다.\n"
             "독립·미지정·OFF·PARTIAL 관계는 변경하지 않습니다. "
-            "개별 실패는 보고서에 기록하고 나머지 연결은 계속 처리합니다."
+            "한 단위가 실패하면 보고서를 저장하고 다음 연결을 시작하기 전에 멈춥니다."
         )
         if verify and groups:
             message += "\nGenerator Sync 대상은 SpeedTree 10.1 사전검사를 수행합니다."
@@ -3373,17 +3373,8 @@ class App:
                 )
                 return payload
 
-            for unit in plan["units"]:
-                update_unit_result(
-                    payload["unit_results"],
-                    unit["unit_id"],
-                    outcome="pending_retry",
-                )
-            payload["failures"] = [
-                copy.deepcopy(entry["failure"])
-                for entry in payload["unit_results"]
-                if entry.get("outcome") == "failed" and entry.get("failure")
-            ]
+            # Keep each source failure and its retry eligibility until that
+            # unit actually starts. An earlier failure stops the pipeline.
             payload["status"] = "retrying"
             payload["summary"] = summarize_unit_results(
                 payload["unit_results"]
@@ -3443,6 +3434,10 @@ class App:
                             ),
                         },
                     )
+                    payload["failures"] = [
+                        failure for failure in payload["failures"]
+                        if failure.get("unit_id") != unit["unit_id"]
+                    ]
                     payload["status"] = "retrying"
                     payload["summary"] = summarize_unit_results(
                         payload["unit_results"]

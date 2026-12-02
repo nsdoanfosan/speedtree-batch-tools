@@ -85,3 +85,55 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
         with mock.patch.object(GUI.messagebox, "askyesno", return_value=False) as ask:
             self.app.retry_failed_connected_units()
         self.assertIn("job-1.json", ask.call_args.args[1])
+
+    def test_stopping_retry_preserves_unattempted_failures_for_next_retry(self):
+        app = self.app
+        app.config = {}
+        app.verify_var = mock.Mock()
+        app.verify_var.get.return_value = False
+        board = []
+        for folder_name in ("first", "later"):
+            folder = self.board / folder_name
+            folder.mkdir(parents=True)
+            board.append({
+                "folder": str(folder), "manifest": {"groups": [{
+                    "master": "master.spm", "followers": [{"file": "child.spm"}],
+                }]},
+            })
+        scope = app._connected_scope_from_board(board)
+        units = GUI.connected_unit_records(scope["groups"], [])
+        settings = GUI.connected_settings(app.config, False, self.board)
+        identities = GUI.scope_dependency_identities(units, settings)
+        entries = GUI.new_unit_results(units, identities)
+        failures = [{"unit_id": unit["unit_id"], "reason": "original failure"}
+                    for unit in units]
+        for unit, failure in zip(units, failures):
+            GUI.update_unit_result(entries, unit["unit_id"], outcome="failed", failure=failure)
+        GUI.apply_final_identities(entries, identities)
+        source = {
+            "schema_version": 2, "status": "partial", "root": str(self.board),
+            "unit_results": entries, "failures": failures,
+        }
+        anchor = {"board_root": str(self.board), "report": {"path": "source.json"}}
+        app._latest_connected_retry_report = mock.Mock(return_value=(source, anchor))
+        app._start_job = mock.Mock()
+        app._execute_connected_runtime_unit = mock.Mock(return_value={
+            "ok": False, "reason": "still unavailable", "classification": {},
+            "attempts": [], "retry_exhausted": False,
+        })
+        with mock.patch.object(GUI.messagebox, "askyesno", return_value=True), \
+                mock.patch.object(GUI.engine, "scan_tree_folders", return_value=board), \
+                mock.patch.object(GUI, "REPORT_DIR", self.root / "reports"):
+            app.retry_failed_connected_units()
+            run = app._start_job.call_args.args[1]
+            result = run(lambda stage, percent: None)
+
+        app._execute_connected_runtime_unit.assert_called_once()
+        saved, _ = GUI.load_exact_report(result["report_path"], result["report_identity"])
+        self.assertEqual(saved["status"], "failed")
+        self.assertEqual(saved["summary"]["generator"]["failed"], 2)
+        self.assertEqual(saved["failures"][1], failures[1])
+        self.assertEqual(
+            [entry["unit_id"] for entry in GUI.selected_failed_units(saved)],
+            [unit["unit_id"] for unit in units],
+        )
