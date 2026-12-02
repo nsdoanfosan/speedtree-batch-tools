@@ -142,6 +142,42 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
         )
         self.assertFalse(app._start_job.call_args.kwargs["shared_queue"])
 
+    def test_cancelled_base_mapping_discards_all_pending_relationships(self):
+        app = GUI.App.__new__(GUI.App)
+        app.root = mock.Mock()
+        app.status_var = mock.Mock()
+        app._start_job = mock.Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            master = "SK_main.spm"
+            manifest = GUI.engine.default_manifest()
+            GUI.engine.set_master(manifest, master)
+            GUI.engine.save_manifest(folder, manifest)
+            items = [
+                {"folder": folder, "file": name}
+                for name in ("SK_one.spm", "SK_two.spm", "SK_three.spm")
+            ]
+            for promote in (False, True):
+                with self.subTest(promote=promote), mock.patch.object(
+                    GUI.engine.SPMDocument, "from_path"
+                ), mock.patch.object(
+                    GUI.engine, "source_base_categories", return_value={}
+                ), mock.patch.object(
+                    GUI.engine, "suggest_base_map", return_value={"Leaf": "Leaf"}
+                ), mock.patch.object(
+                    GUI, "BaseMapDialog", side_effect=[
+                        mock.Mock(result={"Leaf": "Leaf"}),
+                        mock.Mock(result=None),
+                        mock.Mock(result={"Leaf": "Leaf"}),
+                    ]
+                ) as dialog:
+                    app.connect_followers_to_master(
+                        items, "SK_new.spm" if promote else master,
+                        promote_master=promote,
+                    )
+                    self.assertEqual(dialog.call_count, 2)
+                    app._start_job.assert_not_called()
+
     def test_fast_status_stays_nonblocking_without_running_analysis(self):
         app = GUI.App.__new__(GUI.App)
         app.cached_master_signature = mock.Mock(
