@@ -2489,24 +2489,11 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
             app.progress_bar = ttk.Progressbar(root, maximum=100)
             app.cancel_job_button = ttk.Button(root)
             entered = threading.Event()
-            shared_results = []
-
-            class Lease:
-                finished = False
-
-                def finish(self, *, success, result):
-                    self.finished = True
-                    shared_results.append((success, result))
-
-            class Runtime:
-                def enqueue(self, _label, _payload):
-                    return {"id": "shared-1", "sequence": 1}
-
-                def wait_for_turn(self, _job_id, *, on_wait, cancel_event):
-                    self.cancel_event = cancel_event
-                    return Lease()
-
-            app.shared_queue_runtime = Runtime()
+            temporary = tempfile.TemporaryDirectory()
+            self.addCleanup(temporary.cleanup)
+            state_path = Path(temporary.name) / "jobs.json"
+            app.shared_queue_runtime = GUI.SharedQueueRuntime("sync-test", state_path)
+            self.addCleanup(app.shared_queue_runtime.shutdown)
 
             def work(report):
                 entered.set()
@@ -2530,10 +2517,11 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
                 "cancelled_at_safe_boundary",
             )
             self.assertIn("취소됨", app.status_var.get())
-            self.assertEqual(shared_results[0][0], False)
-            self.assertEqual(shared_results[0][1]["outcome"], "cancelled")
+            job, = json.loads(state_path.read_text(encoding="utf-8"))["jobs"]
+            self.assertEqual(job["status"], "cancelled")
+            self.assertEqual(job["result"]["outcome"], "cancelled")
             self.assertEqual(
-                shared_results[0][1]["termination_state"],
+                job["result"]["termination_state"],
                 "cancelled_at_safe_boundary",
             )
             showerror.assert_not_called()
@@ -2687,9 +2675,9 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
             class Lease:
                 finished = False
 
-                def finish(self, *, success, result):
+                def finish(self, *, success, result, terminal_status):
                     self.finished = True
-                    shared_results.append((success, result))
+                    shared_results.append((success, result, terminal_status))
 
             class Runtime:
                 def enqueue(self, _label, _payload):
@@ -2718,6 +2706,7 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
             self.assertIn("transaction_rollback_failed", app.job_failures[0][1])
             self.assertEqual(shared_results[0][0], False)
             self.assertEqual(shared_results[0][1]["outcome"], "failed")
+            self.assertEqual(shared_results[0][2], "failed")
         finally:
             root.destroy()
 

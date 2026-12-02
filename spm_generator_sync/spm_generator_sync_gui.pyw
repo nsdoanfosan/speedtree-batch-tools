@@ -4060,6 +4060,7 @@ class App:
                             exception_payload = {"status": "cancelled"}
                         lease.finish(
                             success=False,
+                            terminal_status="cancelled" if cancelled else "failed",
                             result=shared_queue_result(
                                 exception_payload,
                                 job["id"],
