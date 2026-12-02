@@ -163,10 +163,26 @@ def validate_native_root_mappings(mappings, skeleton_bones):
             raise NativeReceiptError("one FBX start cluster names different native bone IDs")
 
 
+def _ranges_touch_vertices(ranges, sorted_vertices):
+    for first, last in ranges:
+        index = bisect.bisect_left(sorted_vertices, first)
+        if index < len(sorted_vertices) and sorted_vertices[index] <= last:
+            return True
+    return False
+
+
 def load_native_export_receipt(
     path, *, source_spm=None, skeleton_bones=None, expected_sha256=None, root_mappings_out=None,
+    materialized_vertices_by_geometry=None,
 ):
-    """Load one fresh native receipt without any SPM-side reconstruction."""
+    """Validate an export or replay a pinned receipt for specific saved vertices."""
+    queried_vertices = None
+    if materialized_vertices_by_geometry is not None:
+        if source_spm is not None or expected_sha256 is None or skeleton_bones is None:
+            raise NativeReceiptError("materialized replay requires the pinned receipt and final Skeleton")
+        queried_vertices = {
+            ordinal: sorted(indices) for ordinal, indices in materialized_vertices_by_geometry.items()
+        }
     receipt_path = Path(path).resolve()
     try:
         content = receipt_path.read_bytes()
@@ -322,15 +338,6 @@ def load_native_export_receipt(
             raise NativeReceiptError("native generated-instance row is invalid") from exc
         if source_bone_id and source_bone_id not in bone_ids:
             raise NativeReceiptError("native source_bone_id is absent from the receipt")
-        if (
-            source_bone_id == 0
-            and source_object_id != 0
-            and not str(row.get("source_rtti") or "").strip()
-        ):
-            raise NativeReceiptError(
-                "native Root binding has an unresolved runtime source object; "
-                "regenerate with the current SpeedTree exporter"
-            )
         if not 0 <= geometry_ordinal < len(checked_geometries):
             raise NativeReceiptError("native generated-instance geometry is invalid")
         maximum = checked_geometries[geometry_ordinal]["vertex_count"] - 1
@@ -347,6 +354,18 @@ def load_native_export_receipt(
             previous_last = last
         if not checked_ranges:
             raise NativeReceiptError("native generated instance has no vertex range")
+        if (
+            source_bone_id == 0
+            and source_object_id != 0
+            and not str(row.get("source_rtti") or "").strip()
+            and (queried_vertices is None or _ranges_touch_vertices(
+                checked_ranges, queried_vertices.get(geometry_ordinal, ()),
+            ))
+        ):
+            raise NativeReceiptError(
+                "native Root binding has an unresolved runtime source object; "
+                "regenerate with the current SpeedTree exporter"
+            )
 
         checked = {
             **row,

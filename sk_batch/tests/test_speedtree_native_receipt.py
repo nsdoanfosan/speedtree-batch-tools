@@ -483,7 +483,18 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
                     "kind": builder.MANIFEST_KIND, "status": "ready", "content_decision": "build",
                     "build_cache": signature, "base": {"fbx": record}, "assembly_source_blend": record,
                     "final_skeleton": snapshot, "wind_contract": {"wind_json": record},
-                    "parts": [{"fbx": record}],
+                    "attachment_bone_contract": {
+                        "policy": "native_modeler_runtime_receipt_v5_exact_pose_skeleton_index_zero",
+                        "receipt": builder.file_fingerprint(receipt_path),
+                    },
+                    "parts": [{"fbx": record, "bindings": [{
+                        "bone_influences": [{"bone": name, "weight": 1.0}],
+                        "bone_influence_source": {
+                            "native_root_resolution": "not_required", "native_root_bone": "",
+                            "geometry_ordinal": 0, "native_vertex_indices": [2], "source_bone_id": 7,
+                            "node_guid": base64.b64encode(bytes(range(16))).decode("ascii"),
+                        },
+                    }]}],
                 }
                 (folder / "tree_cluster_assembly_bindings.json").write_text(json.dumps(manifest), encoding="utf-8")
                 arguments = (handoff, armature, mesh, folder, artifact, artifact)
