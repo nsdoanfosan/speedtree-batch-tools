@@ -178,6 +178,34 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
                     self.assertEqual(dialog.call_count, 2)
                     app._start_job.assert_not_called()
 
+    def test_queued_group_changes_stop_before_master_promotion(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            source, destination = "SK_source.spm", "SK_destination.spm"
+            app = GUI.App.__new__(GUI.App)
+            app.root = mock.Mock()
+            app._start_job = mock.Mock()
+            with mock.patch.object(GUI.engine.SPMDocument, "from_path"), mock.patch.object(
+                GUI.engine, "source_base_categories", return_value={}
+            ), mock.patch.object(
+                GUI.engine, "suggest_base_map", return_value={}
+            ), mock.patch.object(GUI, "BaseMapDialog", return_value=mock.Mock(result={})):
+                app.connect_followers_to_master(
+                    [{"folder": folder, "file": source}], destination, promote_master=True
+                )
+            for owner, message in ((source, "자식이 1개"), (destination, "이미 마스터")):
+                with self.subTest(owner=owner):
+                    manifest = GUI.engine.set_master(GUI.engine.default_manifest(), owner)
+                    GUI.engine.assign_follower(manifest, owner, "SK_child.spm", {})
+                    GUI.engine.save_manifest(folder, manifest)
+                    before = (folder / GUI.engine.MANIFEST_NAME).read_bytes()
+                    with mock.patch.object(GUI.engine, "promote_master") as promote:
+                        work = app._start_job.call_args.args[1]
+                        with self.assertRaisesRegex(GUI.engine.SyncError, message):
+                            work(mock.Mock())
+                        promote.assert_not_called()
+                    self.assertEqual((folder / GUI.engine.MANIFEST_NAME).read_bytes(), before)
+
     def test_fast_status_stays_nonblocking_without_running_analysis(self):
         app = GUI.App.__new__(GUI.App)
         app.cached_master_signature = mock.Mock(

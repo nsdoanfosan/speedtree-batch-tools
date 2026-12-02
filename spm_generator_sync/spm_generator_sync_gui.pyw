@@ -1897,8 +1897,14 @@ class App:
                 parent=self.root,
             )
             return
-        source_doc = engine.SPMDocument.from_path(folder / master, full=False)
         manifest = engine.load_manifest(folder)
+        follower_names = {item["file"] for item in items if item["file"] != master}
+        try:
+            engine.validate_follower_selection(manifest, follower_names)
+        except engine.SyncError as exc:
+            messagebox.showinfo("자식 연결", str(exc), parent=self.root)
+            return
+        source_doc = engine.SPMDocument.from_path(folder / master, full=False)
         try:
             group = engine.find_group(manifest, master)
         except Exception:
@@ -1927,6 +1933,14 @@ class App:
         def apply(report):
             report("자식 관계 manifest 다시 확인 중...", 15)
             if promote_master:
+                # Check queued role changes before promotion writes the target SPM.
+                current = engine.load_manifest(folder)
+                engine.validate_follower_selection(current, follower_names)
+                if any(group.get("master") == master for group in current["groups"]):
+                    raise engine.SyncError(
+                        f"대기 중 {master}가 이미 마스터로 지정되었습니다. "
+                        "폴더를 다시 검사한 뒤 현재 마스터에 연결하세요."
+                    )
                 engine.promote_master(folder, master)
             live_manifest = engine.load_manifest(folder)
             live_group = engine.find_group(live_manifest, master)
