@@ -1711,7 +1711,10 @@ def shared_queue_result(
 ) -> dict:
     payload = dict(payload or {})
     status = str(payload.get("status") or ("failed" if error else "ok")).casefold()
-    outcome = "completed" if status in {"ok", "completed"} else status
+    outcome = (
+        "completed" if status in {"ok", "completed", "applied", "up_to_date"}
+        else status
+    )
     result = {
         "schema_version": 2,
         "tool": "spm_generator_sync",

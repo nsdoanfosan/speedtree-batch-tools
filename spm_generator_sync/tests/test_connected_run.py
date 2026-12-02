@@ -1293,6 +1293,13 @@ class ConnectedRunContractTests(unittest.TestCase):
         self.assertEqual(result["counts"]["failures"], 9)
         self.assertEqual(result["report"]["sha256"], report_file_identity(FIXTURE)["sha256"])
 
+    def test_selected_apply_success_keeps_engine_status_in_completed_receipt(self):
+        for status in ("applied", "up_to_date"):
+            with self.subTest(status=status):
+                receipt = shared_queue_result({"status": status}, 7)
+                self.assertEqual(receipt["run_status"], status)
+                self.assertEqual(receipt["outcome"], "completed")
+
     def test_retry_source_requires_exact_terminal_queue_anchor(self):
         with tempfile.TemporaryDirectory() as temporary:
             report_path = Path(temporary) / "partial.json"

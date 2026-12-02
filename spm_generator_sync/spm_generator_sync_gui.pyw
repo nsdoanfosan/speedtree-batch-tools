@@ -20,10 +20,10 @@ from tkinter import filedialog, messagebox, ttk
 
 TOOL_DIR = Path(__file__).resolve().parent
 REPO_DIR = TOOL_DIR.parent
-sys.path.insert(0, str(REPO_DIR))
-# Keep the tool folder first: the GUI engine is the sibling
-# spm_generator_sync.py, not the repository package's limited public API.
 sys.path.insert(0, str(TOOL_DIR))
+# SK Batch lazily imports submodules of the public spm_generator_sync package.
+# Keep its parent ahead of the same-named sibling engine loaded below.
+sys.path.insert(0, str(REPO_DIR))
 
 from process_lifecycle import external_handoff_startfile
 
@@ -1268,67 +1268,48 @@ class App:
                         f"{target}←{source}" if source else f"{target}(독립)"
                         for target, source in mapping.items()
                     ]
-                    delta = {
-                        "missing": 0, "master_sync": 0, "missing_bases": 0,
-                        "target_local": 0,
-                        "remove": 0,
-                        "missing_details": [], "master_sync_details": [],
-                        "target_local_details": [],
-                        "remove_details": [],
-                    }
+                    delta = {}
                     risk = {}
+                    current_target_hash = None
+                    analysis_note = ""
                     if fast:
                         structure = "연결됨"
-                        current_target_hash = None
-                    elif prepared_followers is not None:
-                        prepared = prepared_followers.get(
-                            (str(folder), master, name),
-                            {"error": "준비된 분석 결과 없음"},
-                        )
-                        if prepared.get("error"):
-                            structure = "검사 실패"
-                            current_target_hash = None
-                        else:
-                            delta = prepared["delta"]
-                            current_target_hash = prepared[
-                                "current_target_hash"
-                            ]
-                            if delta.get("mapping_errors"):
-                                structure = "매핑 오류"
-                            elif delta["missing"] or delta.get("remove"):
-                                structure = (
-                                    "마스터→자식 반영 "
-                                    f"{delta['missing']} · 초과삭제 {delta.get('remove', 0)}"
-                                )
-                            else:
-                                structure = "동일"
-                            risk = delta.get("scale_risk") or {}
-                            if risk.get("level") == "blocked":
-                                structure = f"⚠ 크기 {risk['ratio']:.2f}배 · " + structure
-                            elif risk.get("level") == "warning":
-                                structure = f"△ 크기 {risk['ratio']:.2f}배 · " + structure
+                        analysis_note = "‘폴더 다시 검사’를 누르면 마스터와 자식의 구조를 비교합니다."
                     else:
-                        try:
-                            delta, current_target_hash = self.cached_follower_analysis(
-                                folder / master, folder / name, mapping,
+                        if prepared_followers is not None:
+                            prepared = prepared_followers.get(
+                                (str(folder), master, name),
+                                {"error": "준비된 분석 결과 없음"},
                             )
-                            if delta.get("mapping_errors"):
-                                structure = "매핑 오류"
-                            elif delta["missing"] or delta.get("remove"):
-                                structure = (
-                                    "마스터→자식 반영 "
-                                    f"{delta['missing']} · 초과삭제 {delta.get('remove', 0)}"
-                                )
+                            if "error" in prepared:
+                                analysis_note = f"구조 검사 실패 · {prepared['error']}"
                             else:
-                                structure = "동일"
-                            risk = delta.get("scale_risk") or {}
-                            if risk.get("level") == "blocked":
-                                structure = f"⚠ 크기 {risk['ratio']:.2f}배 · " + structure
-                            elif risk.get("level") == "warning":
-                                structure = f"△ 크기 {risk['ratio']:.2f}배 · " + structure
-                        except Exception:
+                                delta = prepared["delta"]
+                                current_target_hash = prepared["current_target_hash"]
+                        else:
+                            try:
+                                delta, current_target_hash = self.cached_follower_analysis(
+                                    folder / master, folder / name, mapping,
+                                )
+                            except Exception as exc:
+                                analysis_note = f"구조 검사 실패 · {exc}"
+                        if analysis_note:
                             structure = "검사 실패"
-                            current_target_hash = None
+                        elif delta.get("mapping_errors"):
+                            structure = "매핑 오류"
+                            analysis_note = f"Base 매핑 오류 {delta['mapping_errors']}개 · Base 매핑을 확인하세요."
+                        elif delta["missing"] or delta.get("remove"):
+                            structure = (
+                                "마스터→자식 반영 "
+                                f"{delta['missing']} · 초과삭제 {delta.get('remove', 0)}"
+                            )
+                        else:
+                            structure = "동일"
+                        risk = delta.get("scale_risk") or {}
+                        if risk.get("level") == "blocked":
+                            structure = f"⚠ 크기 {risk['ratio']:.2f}배 · " + structure
+                        elif risk.get("level") == "warning":
+                            structure = f"△ 크기 {risk['ratio']:.2f}배 · " + structure
                     last_hash = follower.get("last_master_hash")
                     if fast:
                         follower_status = (
@@ -1336,6 +1317,8 @@ class App:
                             if follower.get("last_sync")
                             else "미실행"
                         )
+                    elif analysis_note:
+                        follower_status = "확인 불가"
                     elif follower.get("last_sync") and last_hash != signature:
                         follower_status = "마스터 변경"
                     elif follower.get("last_sync") and delta.get("remove"):
@@ -1361,6 +1344,7 @@ class App:
                         "kind": "spm", "folder": folder, "file": name,
                         "role": "follower", "group": group, "follower": follower,
                         "master": master,
+                        "analysis_note": analysis_note,
                         "missing_details": delta.get("missing_details") or [],
                         "master_sync_details": delta.get("master_sync_details") or [],
                         "target_local_details": delta.get("target_local_details") or [],
@@ -1664,8 +1648,12 @@ class App:
             return
         missing = item.get("missing_details") or []
         remove = item.get("remove_details") or []
+        analysis_note = item.get("analysis_note")
+        if analysis_note:
+            self.delta_box.insert("end", analysis_note + "\n", "muted")
         if not missing and not remove:
-            self.delta_box.insert("end", "구조 차이 없음 — 마스터와 자식의 관리 대상 구조가 같습니다.", "muted")
+            if not analysis_note:
+                self.delta_box.insert("end", "구조 차이 없음 — 마스터와 자식의 관리 대상 구조가 같습니다.", "muted")
             self.delta_box.configure(state="disabled")
             return
 
@@ -3165,47 +3153,24 @@ class App:
         )
 
     def _load_connected_retry_anchor(self, anchor):
-        """Reload one report only through its still-retained queue receipt."""
+        """Recheck the selected board's latest report once the job owns the FIFO."""
 
-        runtime = getattr(self, "shared_queue_runtime", None)
-        queue_backend = getattr(runtime, "queue", None)
-        if queue_backend is None:
+        latest = self._latest_connected_retry_report(anchor["board_root"])
+        if latest is None or latest[1] != anchor:
             raise RetryPlanInvalid([
-                "shared queue history is unavailable for retry provenance"
+                "source queue receipt was superseded, changed "
+                "or is no longer retained"
             ])
-        snapshot = queue_backend.snapshot()
-        job = next(
-            (
-                candidate
-                for candidate in snapshot.get("jobs") or ()
-                if str(candidate.get("id")) == str(anchor["queue_job_id"])
-            ),
-            None,
-        )
-        if job is None:
-            raise RetryPlanInvalid([
-                "source queue receipt is no longer retained"
-            ])
-        payload, identity = load_exact_report(
-            anchor["report"]["path"],
-            anchor["report"],
-        )
-        current_anchor = validate_queue_anchored_report(
-            job,
-            payload,
-            identity,
-        )
-        if current_anchor != anchor:
-            raise RetryPlanInvalid(["source queue anchor changed"])
-        return payload, current_anchor
+        return latest
 
-    def _latest_connected_retry_report(self):
-        """Return the newest queue-anchored v2 report with failed units."""
+    def _latest_connected_retry_report(self, board_root=None):
+        """Offer failed units only from the board's most recent connected run."""
 
         runtime = getattr(self, "shared_queue_runtime", None)
         queue_backend = getattr(runtime, "queue", None)
         if queue_backend is None:
             return None
+        root_path = Path(board_root).absolute() if board_root is not None else None
         snapshot = queue_backend.snapshot()
         candidates = sorted(
             snapshot.get("jobs") or (),
@@ -3217,14 +3182,27 @@ class App:
         )
         for job in candidates:
             result = job.get("result") or {}
+            if (
+                result.get("tool") != "spm_generator_sync"
+                or not result.get("run_id")
+            ):
+                continue
+            if root_path and Path(result.get("board_root") or ".").absolute() != root_path:
+                continue
             identity = result.get("report")
             if not isinstance(identity, dict) or not identity.get("path"):
-                continue
+                return None
             try:
                 payload, exact_identity = load_exact_report(
                     identity["path"],
                     identity,
                 )
+                if (payload.get("queue_identity") or {}).get("mode") != "shared":
+                    continue
+                # A newer completed, interrupted or stale run retires the
+                # older failures, even when an idempotent retry changed no files.
+                if payload.get("status") not in {"partial", "failed"}:
+                    return None
                 anchor = validate_queue_anchored_report(
                     job,
                     payload,
@@ -3233,23 +3211,23 @@ class App:
                 if (
                     int(payload.get("schema_version") or 0)
                     >= CONNECTED_REPORT_SCHEMA_VERSION
-                    and str(payload.get("status") or "").casefold()
-                    in {"partial", "failed"}
                     and selected_failed_units(payload)
                 ):
                     return payload, anchor
             except (OSError, RetryPlanInvalid):
-                continue
+                return None
+            return None
         return None
 
     def retry_failed_connected_units(self):
         """Revalidate immutable evidence and enqueue only its failed units."""
 
-        latest = self._latest_connected_retry_report()
+        board_root = self.root_var.get().strip()
+        latest = self._latest_connected_retry_report(board_root)
         if latest is None:
             messagebox.showinfo(
                 "연결 실패 재시도",
-                "재시도 가능한 v2 부분 완료 보고서가 없습니다.",
+                "현재 보드의 마지막 연결 실행에 재시도할 실패 단위가 없습니다.",
                 parent=self.root,
             )
             return
@@ -3280,7 +3258,6 @@ class App:
 
         job_config = dict(self.config)
         verify = bool(self.verify_var.get())
-        board_root = self.root_var.get().strip()
 
         def apply(report):
             report("재시도 원본 보고서 무결성 확인 중", 1)

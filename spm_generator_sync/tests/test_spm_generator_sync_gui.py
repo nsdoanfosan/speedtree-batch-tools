@@ -171,6 +171,57 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
         self.assertNotIn("정밀 검사 대기", source)
         self.assertNotIn("동기화 점검 필요", source)
 
+    def test_follower_details_claim_equality_only_after_successful_analysis(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        app = GUI.App.__new__(GUI.App)
+        app.tree = ttk.Treeview(root, columns=("role", "base", "structure", "status", "last"))
+        app.delta_box = tk.Text(root)
+        app.item_meta = {}
+        app.signature_cache = {}
+        app.analysis_cache = {}
+        folder = Path("Trees")
+        app.root_var = tk.StringVar(root, value=str(folder))
+        master, follower = "SK_A.spm", "SK_B.spm"
+        app.board = [{
+            "folder": str(folder),
+            "spms": [master, follower],
+            "manifest": {"groups": [{
+                "master": master,
+                "followers": [{
+                    "file": follower,
+                    "last_sync": "recorded",
+                    "last_master_hash": "master",
+                    "last_target_hash": "target",
+                }],
+            }]},
+        }]
+        master_rows = {(str(folder), master): ("최신", "master")}
+        key = (str(folder), master, follower)
+        cases = [
+            (True, None, "폴더 다시 검사", "적용됨"),
+            (False, {"error": "SPM read failed"}, "SPM read failed", "확인 불가"),
+            (False, {"delta": {"missing": 0, "mapping_errors": 1},
+                     "current_target_hash": "target"}, "매핑 오류", "확인 불가"),
+            (False, {"delta": {"missing": 0}, "current_target_hash": "target"},
+             "구조 차이 없음", "최신"),
+        ]
+        for fast, analysis, detail, status in cases:
+            with self.subTest(detail=detail), mock.patch.object(GUI, "save_analysis_cache"):
+                prepared = None if fast else {
+                    "masters": master_rows, "followers": {key: analysis},
+                }
+                app.render_board(fast=fast, prepared_analysis=prepared)
+                iid, item = next((i, m) for i, m in app.item_meta.items()
+                                 if m.get("role") == "follower")
+                app.show_delta_details(item)
+                shown = app.delta_box.get("1.0", "end")
+                self.assertIn(detail, shown)
+                self.assertEqual(app.tree.set(iid, "status"), status)
+                if status != "최신":
+                    self.assertNotIn("구조 차이 없음", shown)
+
     def test_gui_uses_full_sibling_engine_module(self):
         self.assertEqual(
             Path(GUI.engine.__file__).resolve(),
