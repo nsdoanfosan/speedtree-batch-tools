@@ -2745,8 +2745,6 @@ class App:
     def _reusable_retry_plan_cache(self):
         """Return only a completed prior run's durable plan candidate."""
 
-        if self.__dict__.pop("_skip_retry_plan_cache_once", False):
-            return None
         tracker = getattr(self, "_active_retry_progress", None)
         if tracker is None:
             return None
@@ -3235,7 +3233,6 @@ class App:
         if listed_root is None or _normalized_path(self.root_var.get()) == listed_root:
             return
         if self.items:
-            self._scan_checked_paths = self._checked_scan_paths()
             self._clear_scan_rows()
         if getattr(self, "_initial_live_status_generation", None) is not None:
             self._scan_generation += 1
@@ -3243,12 +3240,30 @@ class App:
             self._set_scan_controls(False)
         self.progress_var.set("루트 변경 · 새 목록을 스캔하세요")
 
-    def _checked_scan_paths(self):
-        if not self.items:
-            return getattr(self, "_scan_checked_paths", None)
-        if self.checked_rows.armed:
-            return None
-        return {
+    def _remember_scan_selection(self, *, clicked=None, select_all=None):
+        # Only a user selection changes this root's execution scope. An empty
+        # exact set remains authoritative when discovery later finds new files.
+        root_var = getattr(self, "root_var", None)
+        if root_var is None:
+            return
+        root = _normalized_path(root_var.get())
+        scopes = self.__dict__.setdefault("_explicit_scan_selections", {})
+        if select_all is not None:
+            if select_all:
+                scopes.pop(root, None)
+            else:
+                scopes[root] = set()
+            return
+        if clicked is not None:
+            item = self.items[clicked]
+            path = _normalized_path(item["spm"])
+            paths = scopes.setdefault(root, set())
+            if item["checked"]:
+                paths.add(path)
+            else:
+                paths.discard(path)
+            return
+        scopes[root] = {
             _normalized_path(item["spm"])
             for item in self.items.values() if item["checked"]
         }
@@ -3299,13 +3314,8 @@ class App:
         with self.state_lock:
             refresh_state(self.state)
         listed_root = _normalized_path(root)
-        checked_paths = None
-        if listed_root == getattr(self, "_listed_scan_root", None):
-            # Only the initial/select-all mode includes newly discovered SPMs.
-            # A rescan must not broaden a checked Assembly, Push or retry request.
-            checked_paths = self._checked_scan_paths()
+        checked_paths = getattr(self, "_explicit_scan_selections", {}).get(listed_root)
         self._listed_scan_root = listed_root
-        self._scan_checked_paths = checked_paths
         self._clear_scan_rows()
         cluster_sources = [
             row
@@ -4240,7 +4250,7 @@ class App:
         region = self.tree.identify_region(event.x, event.y)
         iid = self.tree.identify_row(event.y)
         if iid in getattr(self, "folder_rows", {}):
-            self.checked_rows.set_all(False)
+            self._set_all(False)
             self.tree.selection_set(iid)
             self.tree.focus(iid)
             self.tree.focus_set()
@@ -4255,6 +4265,7 @@ class App:
             self.tree.focus(iid)
             self.tree.focus_set()
             self.checked_rows.click(iid)
+            self._remember_scan_selection(clicked=iid)
             return "break"
         if region != "cell":
             return
@@ -4282,7 +4293,7 @@ class App:
 
     def _set_all(self, checked):
         self.checked_rows.set_all(checked)
-        self._scan_checked_paths = None if checked else set()
+        self._remember_scan_selection(select_all=checked)
 
     def _set_temporary_cluster_without_assembly_push_rows(self):
         """Check only owners that have cluster sources but no Assembly output."""
@@ -4294,6 +4305,7 @@ class App:
             if callable(getattr(self.tree, "item", None)):
                 self._redraw_checked_row(iid, item)
         self.checked_rows.armed = False
+        self._remember_scan_selection()
         self.log(
             "[임시 선택] cluster는 있고 Assembly가 없는 Tree 행 "
             f"{checked_count}개만 Unreal Push 대상으로 체크"
@@ -4318,6 +4330,7 @@ class App:
             checked_count += int(checked)
             self._redraw_checked_row(iid, item)
         self.checked_rows.armed = False
+        self._remember_scan_selection()
         message = (
             f"최근 {hours:g}시간 수정 SPM {checked_count}개 체크 "
             f"(총 {len(self.items)}개)"
@@ -6963,6 +6976,7 @@ class App:
         scope,
         dialog_title,
         empty_message,
+        cfg_snapshot=None,
     ):
         """Snapshot one explicit retry scope and plan it off the Tk thread."""
         self._close_cell_editor()
@@ -6979,27 +6993,30 @@ class App:
         # exact checked retry is itself an explicit rerun request; it does not
         # require a second force checkbox and a historical success receipt
         # cannot veto it (#175/#178).
-        force_var = getattr(self, "force_var", None)
-        try:
-            force_checked = bool(force_var.get()) if force_var else False
-        except Exception:
-            force_checked = False
-        retry_force_rerun = bool(scope == "checked" or force_checked)
-        retry_force_full_rebuild = bool(force_checked)
+        if cfg_snapshot is None:
+            cfg = dict(self._collect_cfg())
+            force_var = getattr(self, "force_var", None)
+            try:
+                force_checked = bool(force_var.get()) if force_var else False
+            except Exception:
+                force_checked = False
+            cfg["_retry_force_rerun"] = bool(scope == "checked" or force_checked)
+            cfg["_retry_force_full_rebuild"] = bool(force_checked)
+        else:
+            cfg = dict(cfg_snapshot)
         retry_request = {
             "scope": str(scope),
             "dialog_title": str(dialog_title),
             "empty_message": str(empty_message),
-            "force_rerun": retry_force_rerun,
-            "force_full_rebuild": retry_force_full_rebuild,
+            "force_rerun": cfg["_retry_force_rerun"],
+            "force_full_rebuild": cfg["_retry_force_full_rebuild"],
+            "target_ids": candidate_iids,
+            "cfg": cfg,
         }
-        cfg = dict(self._collect_cfg())
-        cfg["_retry_force_rerun"] = retry_force_rerun
-        cfg["_retry_force_full_rebuild"] = retry_force_full_rebuild
         inventory_snapshot, _snapshot_targets = self._snapshot_batch_request(
             candidate_iids
         )
-        cached_plan = self._reusable_retry_plan_cache()
+        cached_plan = self._reusable_retry_plan_cache() if cfg_snapshot is None else None
         tracker = None
         if getattr(self, "_async_retry_planning_enabled", False):
             if (
@@ -8437,11 +8454,17 @@ class App:
             })
         self._production_source_revision_precheck()
         error = plan.get("error")
-        if self.stop_flag.is_set() and tracker is not None:
-            tracker.finish_planning(
-                RETRY_STAGE_CANCELLED,
-                "operator cancelled during retry planning",
-            )
+        requested_root = (retry_request.get("cfg") or {}).get("root")
+        root_changed = requested_root and _normalized_path(requested_root) != _normalized_path(
+            self.root_var.get()
+        )
+        if root_changed or (self.stop_flag.is_set() and tracker is not None):
+            if tracker is not None:
+                tracker.finish_planning(
+                    RETRY_STAGE_CANCELLED,
+                    "scan root changed during retry planning" if root_changed
+                    else "operator cancelled during retry planning",
+                )
             if not getattr(self, "active_batch_job", None) and not getattr(
                 self, "pending_batch_jobs", ()
             ):
@@ -8470,14 +8493,13 @@ class App:
                         RETRY_STAGE_CANCELLED,
                         "cached retry plan input changed before commit; replanning",
                     )
-                self._skip_retry_plan_cache_once = True
-                restart = (
-                    self.start_checked_failed_results_retry
-                    if retry_scope == "checked"
-                    else self.start_failed_results_retry
+                return self._start_failed_results_retry(
+                    retry_request["target_ids"],
+                    scope=retry_scope,
+                    dialog_title=dialog_title,
+                    empty_message=retry_request["empty_message"],
+                    cfg_snapshot=retry_request["cfg"],
                 )
-                self.root.after(0, restart)
-                return None
         if error:
             if tracker is not None:
                 tracker.finish_planning(

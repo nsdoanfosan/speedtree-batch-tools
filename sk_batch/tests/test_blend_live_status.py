@@ -137,7 +137,6 @@ class DynamicWindSkeletonContractTests(unittest.TestCase):
 
 
 class FakeCheckedRows:
-    armed = True
     @staticmethod
     def sync_after_reload():
         return None

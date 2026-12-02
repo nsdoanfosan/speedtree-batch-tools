@@ -7,6 +7,7 @@ import threading
 import time
 import tkinter as tk
 import unittest
+from types import SimpleNamespace
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -23,11 +24,17 @@ import sk_common
 
 
 class TkScanSelectionTests(unittest.TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         try:
-            self.root = tk.Tk()
+            cls.display = tk.Tk()
         except tk.TclError as exc:
-            self.skipTest(f"Tk display unavailable: {exc}")
+            raise unittest.SkipTest(f"Tk display unavailable: {exc}") from exc
+        cls.display.withdraw()
+        cls.addClassCleanup(cls.display.destroy)
+
+    def setUp(self):
+        self.root = tk.Toplevel(self.display)
         self.root.withdraw()
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -41,8 +48,13 @@ class TkScanSelectionTests(unittest.TestCase):
             asset.write_bytes(b"scan fixture")
         config = self.scratch / "config.json"
         config.write_text(json.dumps({"root": str(self.assets)}), encoding="utf-8")
+        for key in ("LOCALAPPDATA", "XDG_STATE_HOME"):
+            if key in os.environ:
+                self.addCleanup(os.environ.__setitem__, key, os.environ[key])
+            else:
+                self.addCleanup(os.environ.pop, key, None)
+            os.environ[key] = temp.name
         for patch in (
-            mock.patch.dict(os.environ, {"LOCALAPPDATA": temp.name, "XDG_STATE_HOME": temp.name}),
             mock.patch.multiple(sk_common, CONFIG_PATH=config, STATE_PATH=self.scratch / "state.json"),
             mock.patch.object(gui, "save_leaf_contract_cache"),
         ):
@@ -72,8 +84,16 @@ class TkScanSelectionTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail(message)
 
+    def click_asset(self, asset):
+        tree = self.app.tree
+        with (
+            mock.patch.object(tree, "identify_row", return_value=str(asset)),
+            mock.patch.object(tree, "identify_region", return_value="tree"),
+        ):
+            self.assertEqual(self.app._on_click(SimpleNamespace(x=10, y=10)), "break")
+
     def test_rescan_keeps_the_explicit_execution_subset_and_clear_all(self):
-        self.app.checked_rows.click(str(self.first))
+        self.click_asset(self.first)
         third = self.owner / "SK_C.spm"
         third.write_bytes(b"scan fixture")
         self.app.btn_scan.invoke()
@@ -140,7 +160,7 @@ class TkScanSelectionTests(unittest.TestCase):
             self.assertEqual(retry.call_args.args[0], [])
 
     def test_equivalent_root_keeps_selected_path_and_row_identity(self):
-        self.app.checked_rows.click(str(self.first))
+        self.click_asset(self.first)
         self.app.root_var.set(str(self.owner / ".."))
         self.app.btn_scan.invoke()
         self.wait_for_audit()
@@ -148,6 +168,79 @@ class TkScanSelectionTests(unittest.TestCase):
             self.app.btn_push.invoke()
         self.assertEqual([row["spm"] for row in enqueue.call_args.args[0]["targets"]], [self.first])
         self.assertEqual(set(self.app.items), {str(self.first), str(self.second)})
+
+    def test_root_edited_then_reverted_preserves_the_explicit_selection(self):
+        self.click_asset(self.first)
+        self.app.root_var.set(str(self.scratch / "draft"))
+        self.assertEqual(self.app.items, {})
+        (self.owner / "SK_C.spm").write_bytes(b"scan fixture")
+        self.app.root_var.set(str(self.assets))
+        self.app.btn_scan.invoke()
+        self.wait_for_audit()
+        with mock.patch.object(self.app, "_enqueue_batch_job") as enqueue:
+            self.app.btn_push.invoke()
+        self.assertEqual([row["spm"] for row in enqueue.call_args.args[0]["targets"]], [self.first])
+
+    def test_empty_root_recent_selection_remains_exact_when_a_file_appears(self):
+        empty = self.scratch / "empty"
+        empty.mkdir()
+        self.app.root_var.set(str(empty))
+        self.app.btn_scan.invoke()
+        self.wait_for_audit()
+        self.app.btn_recent_24h.invoke()
+        new = empty / "SK_New.spm"
+        new.write_bytes(b"scan fixture")
+        self.app.btn_scan.invoke()
+        self.wait_for_audit()
+        self.assertEqual(list(self.app.items), [str(new)])
+        self.assertFalse(self.app.items[str(new)]["checked"])
+
+    def exercise_cached_retry(self, *, change_root):
+        self.click_asset(self.first)
+        ready = threading.Event()
+        release = threading.Event()
+        targets = []
+        configs = []
+
+        def plan(iids, cfg, *, tracker, **_):
+            targets.append(list(iids))
+            configs.append(cfg)
+            result = {"jobs": [], "selected_iids": list(iids), "cfg": cfg, "tracker": tracker}
+            if len(targets) == 1:
+                ready.set()
+                release.wait(8)
+                result.update(_planning_cache_reused=True, _planning_input_signature={})
+            return result
+
+        with (
+            mock.patch.object(self.app, "_build_failed_retry_plan", side_effect=plan),
+            mock.patch.object(self.app, "_enqueue_batch_job") as enqueue,
+            mock.patch.object(gui.messagebox, "showinfo"),
+        ):
+            self.app.btn_retry_checked.invoke()
+            self.wait_until(ready.is_set, "cached planner did not start")
+            try:
+                self.click_asset(self.second)
+                self.app.force_var.set(True)
+                if change_root:
+                    self.app.root_var.set(str(self.scratch / "another"))
+            finally:
+                release.set()
+                self.wait_until(lambda: self.app.btn_scan.instate(["!disabled"]), "retry did not settle")
+            enqueue.assert_not_called()
+        return targets, configs
+
+    def test_invalidated_cached_retry_uses_original_selection_and_force(self):
+        targets, configs = self.exercise_cached_retry(change_root=False)
+        self.assertEqual(targets, [[str(self.first)], [str(self.first)]])
+        self.assertEqual(configs[0], configs[1])
+        self.assertFalse(configs[1]["_retry_force_full_rebuild"])
+
+    def test_root_change_cancels_an_invalidated_cached_retry(self):
+        targets, _ = self.exercise_cached_retry(change_root=True)
+        self.assertEqual(targets, [[str(self.first)]])
+        self.assertEqual(self.app.items, {})
+        self.assertIn("scan root changed", str(self.app._active_retry_progress.snapshot()))
 
     def test_changed_root_discards_inflight_initial_status_audit(self):
         started = threading.Event()
