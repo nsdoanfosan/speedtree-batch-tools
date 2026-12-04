@@ -222,6 +222,17 @@ def load_native_export_receipt(
         raise NativeReceiptError(
             f"native SpeedTree receipt cannot be read: {receipt_path}"
         ) from exc
+    try:
+        return _validate_native_receipt_data(
+            payload, receipt_path, source_spm, skeleton_bones, root_mappings_out, queried_vertices,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise NativeReceiptError(f"invalid native SpeedTree receipt data: {receipt_path}") from exc
+
+
+def _validate_native_receipt_data(
+    payload, receipt_path, source_spm, skeleton_bones, root_mappings_out, queried_vertices,
+):
     if (
         payload.get("kind") != RECEIPT_KIND
         or payload.get("status") != "ready"

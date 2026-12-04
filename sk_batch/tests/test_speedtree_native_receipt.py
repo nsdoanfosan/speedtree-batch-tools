@@ -290,6 +290,27 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
                         cached, source_spm=spm, regenerate=lambda: regenerated,
                     )
 
+    def test_invalid_serialized_types_enter_the_same_exact_recovery_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            spm, path = self._write(Path(temporary))
+            healthy = path.read_bytes()
+            payload = json.loads(healthy)
+            cached = {"fbx": {"native_receipt": str(path), "cache_hit": True}}
+
+            def regenerate():
+                path.write_bytes(healthy)
+                return {"fbx": {"native_receipt": str(path), "cache_hit": False}}
+
+            for bad in ([], {**payload, "coordinate_contract": ["invalid"]}, {**payload, "bones": 42}):
+                with self.subTest(bad_type=type(bad).__name__):
+                    path.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaises(NativeReceiptError):
+                        load_native_export_receipt(path)
+                    export = mock.Mock(side_effect=regenerate)
+                    _, receipt = validate_exported_native_bundle(cached, source_spm=spm, regenerate=export)
+                    self.assertEqual(receipt["bones"][0]["id"], 7)
+                    export.assert_called_once()
+
     def test_loads_current_native_runtime_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             spm, receipt_path = self._write(Path(temporary))

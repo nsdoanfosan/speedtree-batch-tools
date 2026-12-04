@@ -488,6 +488,50 @@ class BlendLiveStatusTests(unittest.TestCase):
                     gui.load_current_assembly_pipeline_report(spm)
                 validate.assert_not_called()
             self.assertEqual(report.read_bytes(), before)
+            ready, reason = gui.App._texture_normalization_ready(spm, content_receipt_current=True)
+            self.assertFalse(ready)
+            self.assertIn("① Blender Assembly", reason)
+
+    def test_native_receipt_edit_reopens_a_previously_ready_blender_request(self):
+        gui = load_gui_module()
+        app = gui.App.__new__(gui.App)
+        app.log = mock.Mock()
+        app._record_live_blend_status = mock.Mock()
+        app._publish_assembly_stage_contract = mock.Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            spm = Path(temporary) / "SK_tree.spm"
+            spm.write_bytes(b"source")
+            native = spm.parent / "fbx" / "SK_tree.speedtree_native_receipt.json"
+            native.parent.mkdir()
+            receipt = {
+                "kind": "speedtree_native_export_receipt", "schema_version": 5,
+                "status": "ready", "identity_policy": "modeler_runtime_pose_tangent_and_fbx_serializer_records_v5",
+                "coordinate_contract": {"native_unit_to_meter": .3048, "blender_xyz_from_native_xyz": [
+                    "x*0.3048", "y*0.3048", "z*0.3048",
+                ]},
+                "source": {"path": str(spm)}, "geometry_count": 1,
+                "geometries": [{"ordinal": 0, "vertex_count": 1}], "bones": [],
+                "generated_instances": [{"geometry_ordinal": 0, "source_bone_id": 0,
+                    "native_source_object_id": 37, "source_rtti": "Model", "vertex_ranges": [[0, 0]]}],
+            }
+            healthy = json.dumps(receipt).encode()
+            native.write_bytes(healthy)
+            stamp = native.stat().st_mtime_ns
+            before = app._live_status_signature(spm)
+            skip_args = (str(spm), spm, {"current": True, "push_ready": True})
+            with mock.patch.object(gui, "load_native_export_receipt", wraps=gui.load_native_export_receipt) as reads:
+                gui._validate_existing_native_skin(spm)
+                self.assertTrue(app._publish_current_assembly_skip(*skip_args, validated_resume_receipt={}))
+                self.assertEqual(reads.call_count, 1)
+                # Same path, byte length and user timestamp; only the filesystem change token changes.
+                native.write_bytes(healthy.replace(b'"Model"', b'"     "'))
+                os.utime(native, ns=(stamp, stamp))
+                self.assertNotEqual(app._live_status_signature(spm), before)
+                self.assertFalse(app._publish_current_assembly_skip(*skip_args, validated_resume_receipt={}))
+                self.assertEqual(app._publish_assembly_stage_contract.call_count, 1)
+                native.write_bytes(healthy)
+                self.assertTrue(app._publish_current_assembly_skip(*skip_args, validated_resume_receipt={}))
+                self.assertEqual(reads.call_count, 3)
 
     def test_isolated_bark_report_without_exact_handoff_never_migrates(self):
         gui = load_gui_module()

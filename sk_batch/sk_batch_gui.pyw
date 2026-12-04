@@ -34,6 +34,7 @@ from concurrent.futures import (
 )
 from contextlib import contextmanager
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -357,7 +358,7 @@ from blender_resume_receipt import (
     build_blender_resume_receipt,
     validate_blender_resume_receipt,
 )
-from speedtree_native_receipt import load_native_export_receipt
+from speedtree_native_receipt import NativeReceiptError, load_native_export_receipt
 WIND_OPTIONS = (
     ("자동 (식생 종류 기준)", "auto"),
     ("TREE", "TREE"),
@@ -1014,6 +1015,42 @@ def _same_content_identity(recorded, current):
     )
 
 
+def _native_skin_receipt_path(canonical_spm):
+    source = Path(canonical_spm)
+    return source.parent / "fbx" / f"{source.stem}.speedtree_native_receipt.json"
+
+
+def _native_skin_receipt_identity(path):
+    try:
+        identity = _fast_file_change_identity(path)
+    except FileNotFoundError:
+        return None
+    return (
+        identity["change_token"], identity["device"], identity["file_id"],
+        identity["size"], identity["mtime_ns"],
+    )
+
+
+@lru_cache(maxsize=256)
+def _validate_native_skin_version(path, identity):
+    # Cache only a successful verdict for an exact filesystem change token.
+    # The decoded geometry/weight arrays are released after validation.
+    load_native_export_receipt(path)
+    if _native_skin_receipt_identity(path) != identity:
+        raise NativeReceiptError("native SpeedTree receipt changed during validation")
+
+
+def _validate_existing_native_skin(canonical_spm):
+    path = _native_skin_receipt_path(canonical_spm)
+    identity = _native_skin_receipt_identity(path)
+    if identity is None:
+        return
+    if identity[0] is None:
+        load_native_export_receipt(path)
+    else:
+        _validate_native_skin_version(path, identity)
+
+
 def load_current_assembly_pipeline_report(spm, *, migrate_legacy=True):
     """Load a content-current Assembly report, upgrading proven legacy data.
 
@@ -1035,12 +1072,7 @@ def load_current_assembly_pipeline_report(spm, *, migrate_legacy=True):
     # Export passthrough is only useful when the native source binding is valid.
     # Old tagged BaseRef records could have all weights assigned to global Root.
     # Source content freshness is checked below; this check concerns skin identity.
-    native_receipt = (
-        Path(canonical_spm).parent / "fbx"
-        / f"{Path(canonical_spm).stem}.speedtree_native_receipt.json"
-    )
-    if native_receipt.is_file():
-        load_native_export_receipt(native_receipt)
+    _validate_existing_native_skin(canonical_spm)
 
     bark_resolution = report.get("cluster_bark_source_resolution") or {}
     isolated_bark_input = bool(
@@ -3536,11 +3568,13 @@ class App:
             (os.path.normcase(str(path)), stat_key(path))
             for path in texture_paths
         )
-        return (
+        signature = (
             stat_key(spm), stat_key(speedtree_spm), stat_key(blend),
             stat_key(report), stat_key(stmat),
             texture_stats,
         )
+        native = _native_skin_receipt_identity(_native_skin_receipt_path(speedtree_spm))
+        return signature if native is None else signature + (("native_skin", native),)
 
     def _blender_resume_settings(self, iid, item=None):
         """Return only settings that can change durable Assembly output."""
@@ -4056,6 +4090,25 @@ class App:
                         # fast receipt is migrated from this saved status and
                         # current stat identity only when Blender is run.
                         return None
+                    if (
+                        not legacy_snapshot
+                        and signature[:-1] == previous_signature
+                        and signature[-1][:1] == ("native_skin",)
+                    ):
+                        # Earlier signatures tracked every field except the
+                        # native receipt. Upgrade a previously ready row by
+                        # validating just that evidence before reusing it.
+                        with self.state_lock:
+                            saved_status = str((self.state.get(iid) or {}).get("blend_status") or "")
+                        if saved_status.startswith(("최신", "Blend 완료")):
+                            try:
+                                _validate_existing_native_skin(speedtree_output_spm_for(spm))
+                            except (NativeReceiptError, OSError):
+                                pass
+                            else:
+                                return (
+                                    iid, texture_paths, signature, saved_status, push_status, resume_receipt, "",
+                                )
                     # A changed report can point at a new set of
                     # T_/Cluster files.
                     texture_paths = self._reported_texture_paths(spm)
@@ -11460,6 +11513,8 @@ class App:
             return False, f"텍스처 보고서 시간 확인 실패: {exc}"
         try:
             report = load_current_assembly_pipeline_report(spm)
+        except NativeReceiptError as exc:
+            return False, f"SpeedTree 본 영수증 재생성 필요 → ① Blender Assembly ({exc})"
         except (OSError, ValueError, RuntimeError) as exc:
             if "legacy Assembly report" in str(exc):
                 return False, (
@@ -15206,6 +15261,14 @@ class App:
         """Publish one exact current Assembly result without rediscovering work."""
         if not isinstance(repair_state, dict) or not repair_state.get("current"):
             return False
+        if validated_resume_receipt is not None:
+            # A historical ready row may predate the strict native receipt gate.
+            # It must not skip the source export needed to repair a bad cache.
+            try:
+                _validate_existing_native_skin(speedtree_output_spm_for(spm))
+            except (NativeReceiptError, OSError) as exc:
+                self.log(f"① Blender Assembly 본 영수증 재생성 필요: {spm} ({exc})")
+                return False
         self._record_live_blend_status(
             iid,
             spm,
