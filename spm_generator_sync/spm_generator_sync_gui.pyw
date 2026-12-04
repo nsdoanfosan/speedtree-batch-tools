@@ -2769,7 +2769,7 @@ class App:
             "stale": "재계획 필요",
             "incomplete": "중단됨",
         }.get(status, status)
-        prefix = "연결 실패 단위 재시도" if retry else "연결 전체 처리"
+        prefix = "미완료 연결 이어서 처리" if retry else "연결 전체 처리"
         self.status_var.set(
             f"{prefix} {status_label} · Generator "
             f"{generator['succeeded']}/{generator['total']} · "
@@ -2783,13 +2783,13 @@ class App:
             f"상태: {status_label}\n"
             f"Generator Sync 성공: {generator['succeeded']}/{generator['total']} 그룹\n"
             f"Cluster 갱신 성공: {cluster['succeeded']}/{cluster['total']} 관계\n"
-            f"실패: {failure_count}개\n\n"
+            f"실패: {failure_count}개 · 미실행: {generator['pending'] + cluster['pending']}개\n\n"
             f"보고서: {report_path}"
         )
         if result.get("retry_invalidated"):
             detail += (
-                "\n\n현재 보드/콘텐츠가 원본 보고서와 달라 재시도하지 "
-                "않았습니다. 연결 전체 처리에서 새 계획을 만드세요.\n"
+                "\n\n남은 연결은 현재 보드에서 새 계획이 필요합니다. "
+                "위의 성공 수는 저장된 단위 결과입니다.\n"
                 + "\n".join(result["retry_invalidated"][:8])
             )
         failure_lines = []

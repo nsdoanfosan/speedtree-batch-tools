@@ -288,8 +288,8 @@ def _resources_intersect(left: Mapping[str, Any], right: Mapping[str, Any]) -> b
 
 def _overlapping_resources(left_sets, right_sets):
     for left_mode, right_mode in (("write", "read"), ("write", "write"), ("read", "write")):
-        for left in left_sets[left_mode]:
-            for right in right_sets[right_mode]:
+        for left in left_sets.get(left_mode) or ():
+            for right in right_sets.get(right_mode) or ():
                 if _resources_intersect(left, right):
                     yield left, right
 
