@@ -414,6 +414,10 @@ POLICY_CONTRACTS = {
         "SPM을 갱신하는 동안 다른 프로세스가 같은 파일을 변경했습니다.",
         "외부 편집을 보존한 채 다른 writer를 종료하고 SPM을 다시 검사한 뒤 재시도하세요.",
     ),
+    "external_manifest_requires_fresh_plan": _terminal(
+        "관계 manifest가 바뀌어 기존 영수증으로 이 그룹의 동기화를 재개할 수 없습니다.",
+        "SPM Generator Sync에서 현재 마스터·자식 관계와 Base 매핑을 확인하고 ‘연결 전체 동기화 + Cluster 갱신’으로 새 계획을 실행하세요.",
+    ),
 }
 
 # Existing decided families whose operator wording does not need a distinct
@@ -1275,6 +1279,9 @@ _REASON_SEEDS: dict[str, ReasonRow] = {
     ),
     "planning_target_missing": ReasonRow(
         UNSUPPORTED, "sk_batch/sk_batch_gui.pyw", "planning_snapshot_missing",
+    ),
+    "external_manifest_requires_fresh_plan": ReasonRow(
+        UNSUPPORTED, "spm_generator_sync/connected_run.py", "external_manifest_requires_fresh_plan",
     ),
     "production_source_mutated": ReasonRow(
         UNCLASSIFIED, "cluster_bark_source_resolution.py", "",
