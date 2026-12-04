@@ -1706,7 +1706,7 @@ def standardize_base_colors(
         # the managed Bases, leaving independent palettes under local control.
         if name not in categories:
             continue
-        category = categories[name] or classify_base_name(name)
+        category = categories[name]
         if category not in CATEGORY_COLORS:
             warnings.append(f"색 분류가 없는 Base: {name}")
             continue
@@ -2621,10 +2621,8 @@ def source_base_categories(
     result: dict[str, str | None] = {}
     for base in source_document.base_nodes():
         name = source_document.generator_name(base)
-        result[name] = (
-            overrides.get(name)
-            or overrides.get(canonical_base_name(name))
-            or classify_base_name(name)
+        result[name] = overrides.get(
+            name, overrides.get(canonical_base_name(name), classify_base_name(name))
         )
     return result
 
@@ -3176,6 +3174,24 @@ def relation_index(manifest: dict) -> dict[str, dict]:
     return result
 
 
+def assignment_relation(manifest: dict, filename: str) -> tuple:
+    """Ownership and confirmed mapping, independent of sync history."""
+    relations = []
+    for group in manifest.get("groups", []):
+        if group.get("master") == filename:
+            relations.append(("master", filename))
+        for row in group.get("followers", []):
+            if row.get("file") == filename:
+                relations.append((
+                    "follower", group["master"], row.get("base_map"), row.get("base_map_confirmed")
+                ))
+    if filename in manifest.get("independent", []):
+        relations.append(("independent",))
+    if len(relations) > 1:
+        raise SyncError(f"{filename}의 계보에 소유자가 여러 개 있습니다. 관계 설정을 확인하세요.")
+    return relations[0] if relations else ("unassigned",)
+
+
 def _remove_relation(manifest: dict, filename: str) -> None:
     manifest["independent"] = [item for item in manifest.get("independent", []) if item != filename]
     new_groups = []
@@ -3191,6 +3207,8 @@ def _remove_relation(manifest: dict, filename: str) -> None:
 
 
 def set_master(manifest: dict, filename: str) -> dict:
+    if assignment_relation(manifest, filename) == ("master", filename):
+        return manifest
     _remove_relation(manifest, filename)
     manifest.setdefault("groups", []).append({
         "master": filename,
@@ -3204,6 +3222,9 @@ def promote_master(
     folder: Path,
     filename: str,
     verify_callback=None,
+    *,
+    assignments=(),
+    expected_manifest: dict | None = None,
 ) -> dict:
     """Promote one SPM and standardize its master-side Base data immediately."""
 
@@ -3213,13 +3234,23 @@ def promote_master(
         raise SyncError(f"마스터 SPM이 없습니다: {master_path}")
 
     manifest, manifest_fingerprint = load_manifest_snapshot(folder)
+    if expected_manifest is not None and manifest != expected_manifest:
+        raise SyncError(f"승격 직전에 관계 설정이 변경되었습니다: {filename}")
+    was_master = assignment_relation(manifest, filename) == ("master", filename)
+    if was_master and assignments:
+        manifest = save_follower_assignments(folder, manifest, manifest_fingerprint, filename, assignments)
+        return {
+            "manifest": manifest, "master": str(master_path), "changed": False,
+            "color_updates": 0, "reference_renames": [], "warnings": [], "backup_dir": None,
+        }
     set_master(manifest, filename)
+    assign_confirmed_followers(manifest, filename, assignments)
     group = find_group(manifest, filename)
     document, rendered, color_updates, reference_renames, warnings = (
-        standardize_master_document(master_path)
+        standardize_master_document(master_path, group.get("base_categories"))
     )
-    categories = source_base_categories(document)
-    group["base_categories"] = categories
+    if not was_master:
+        group["base_categories"] = source_base_categories(document)
     original_text, compressed, current_fingerprint = read_spm_snapshot(
         master_path
     )
@@ -3238,6 +3269,13 @@ def promote_master(
         master_path: document.source_fingerprint,
     })
     _assert_manifest_unchanged(folder, manifest_fingerprint)
+
+    if was_master and not changed:
+        return {
+            "manifest": manifest, "master": str(master_path), "changed": False,
+            "color_updates": color_updates, "reference_renames": reference_renames,
+            "warnings": warnings, "backup_dir": None,
+        }
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_dir = folder / BACKUP_SUBDIR / f"master_promotion_{stamp}"
@@ -3266,8 +3304,9 @@ def promote_master(
             if verify_callback is not None:
                 verify_callback(master_path)
         _assert_manifest_unchanged(folder, manifest_fingerprint)
-        manifest_write_attempted = True
-        save_manifest(folder, manifest)
+        if not was_master:
+            manifest_write_attempted = True
+            save_manifest(folder, manifest)
     except Exception:
         shutil.copy2(master_backup, master_path)
         if manifest_write_attempted:
@@ -3300,7 +3339,7 @@ def validate_follower_selection(manifest: dict, filenames: set[str]) -> None:
     for group in manifest.get("groups", []):
         children = group.get("followers") or []
         master = group.get("master")
-        if master in filenames and children:
+        if master in filenames and any(child.get("file") not in filenames for child in children):
             raise SyncError(
                 f"{master}에는 연결된 자식이 {len(children)}개 있습니다. "
                 "자식의 기존 매핑을 보존하려면 먼저 각 자식을 다른 마스터에 "
@@ -3319,6 +3358,8 @@ def assign_follower(
         raise SyncError(f"마스터를 자신의 자식으로 연결할 수 없습니다: {master}")
     group = find_group(manifest, master)
     validate_follower_selection(manifest, {filename})
+    if assignment_relation(manifest, filename) == ("follower", master, base_map, confirmed):
+        return manifest
     _remove_relation(manifest, filename)
     group.setdefault("followers", []).append({
         "file": filename,
@@ -3330,6 +3371,28 @@ def assign_follower(
     })
     group["followers"].sort(key=lambda item: item.get("file", "").casefold())
     return manifest
+
+
+def assign_confirmed_followers(manifest: dict, master: str, assignments) -> None:
+    """Move explicitly mapped children before demoting an emptied source group."""
+    names = {name for name, _mapping in assignments}
+    if master in names or len(names) != len(assignments):
+        raise SyncError("자식 연결 대상에 마스터 자신 또는 중복된 파일이 있습니다.")
+    validate_follower_selection(manifest, names)
+    for name in names | {master}:
+        assignment_relation(manifest, name)
+    masters = {group.get("master") for group in manifest.get("groups", [])}
+    for name, mapping in sorted(assignments, key=lambda entry: entry[0] in masters):
+        assign_follower(manifest, master, name, mapping)
+
+
+def save_follower_assignments(folder, manifest, fingerprint, master, assignments) -> dict:
+    updated = copy.deepcopy(manifest)
+    assign_confirmed_followers(updated, master, assignments)
+    _assert_manifest_unchanged(folder, fingerprint)
+    if updated != manifest:
+        save_manifest(folder, updated)
+    return updated
 
 
 def scan_exact_folders(

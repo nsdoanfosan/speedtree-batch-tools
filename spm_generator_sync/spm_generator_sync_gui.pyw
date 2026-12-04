@@ -1854,10 +1854,17 @@ class App:
         folder = item["folder"]
         if item.get("role") == "master":
             return
+        original_relation = engine.assignment_relation(engine.load_manifest(folder), item["file"])
 
         def apply(report):
             report("마스터 관계 적용 중...", 35)
-            return engine.promote_master(folder, item["file"])
+            current = engine.load_manifest(folder)
+            relation = engine.assignment_relation(current, item["file"])
+            if relation == ("master", item["file"]):
+                return {"color_updates": 0}
+            if relation != original_relation:
+                raise engine.SyncError(f"대기 중 마스터로 지정할 파일의 계보가 변경되었습니다: {item['file']}")
+            return engine.promote_master(folder, item["file"], expected_manifest=current)
 
         def done(result):
             self.refresh_folders(
@@ -1915,10 +1922,19 @@ class App:
         follower_names = {item["file"] for item in items if item["file"] != master}
         try:
             engine.validate_follower_selection(manifest, follower_names)
+            original_relations = {
+                name: engine.assignment_relation(manifest, name) for name in follower_names | {master}
+            }
         except engine.SyncError as exc:
             messagebox.showinfo("자식 연결", str(exc), parent=self.root)
             return
         source_doc = engine.SPMDocument.from_path(folder / master, full=False)
+
+        def base_identities(document):
+            return sorted((document.generator_name(base), document.generator_guid(base))
+                          for base in document.base_nodes())
+
+        confirmed_bases = {master: base_identities(source_doc)}
         try:
             group = engine.find_group(manifest, master)
         except Exception:
@@ -1932,6 +1948,7 @@ class App:
             if item["file"] == master:
                 continue
             target_doc = engine.SPMDocument.from_path(folder / item["file"], full=False)
+            confirmed_bases[item["file"]] = base_identities(target_doc)
             suggestion = engine.suggest_base_map(source_doc, target_doc, categories)
             dialog = BaseMapDialog(
                 self.root, folder / master, folder / item["file"], suggestion
@@ -1946,27 +1963,24 @@ class App:
 
         def apply(report):
             report("자식 관계 manifest 다시 확인 중...", 15)
-            if promote_master:
-                # Check queued role changes before promotion writes the target SPM.
-                current = engine.load_manifest(folder)
-                engine.validate_follower_selection(current, follower_names)
-                if any(group.get("master") == master for group in current["groups"]):
-                    raise engine.SyncError(
-                        f"대기 중 {master}가 이미 마스터로 지정되었습니다. "
-                        "폴더를 다시 검사한 뒤 현재 마스터에 연결하세요."
-                    )
-                engine.promote_master(folder, master)
-            live_manifest = engine.load_manifest(folder)
-            live_group = engine.find_group(live_manifest, master)
-            live_group["base_categories"] = categories
+            current, fingerprint = engine.load_manifest_snapshot(folder)
+            engine.validate_follower_selection(current, follower_names)
+            destination = engine.assignment_relation(current, master)
+            existing_master = destination == ("master", master)
+            if not existing_master and (not promote_master or destination != original_relations[master]):
+                raise engine.SyncError(f"대기 중 대상의 계보가 변경되었습니다: {master}")
             for name, mapping in assignments:
-                engine.assign_follower(
-                    live_manifest,
-                    master,
-                    name,
-                    mapping,
-                )
-            engine.save_manifest(folder, live_manifest)
+                relation = engine.assignment_relation(current, name)
+                if relation not in (original_relations[name], ("follower", master, mapping, True)):
+                    raise engine.SyncError(f"대기 중 자식의 계보 또는 매핑이 변경되었습니다: {name}")
+            for name, identities in confirmed_bases.items():
+                document = engine.SPMDocument.from_path(folder / name, full=False)
+                if base_identities(document) != identities:
+                    raise engine.SyncError(f"대기 중 확인한 Base 이름 또는 GUID가 변경되었습니다: {name}")
+            if existing_master:
+                engine.save_follower_assignments(folder, current, fingerprint, master, assignments)
+            else:
+                engine.promote_master(folder, master, assignments=assignments, expected_manifest=current)
             return {
                 "status": "completed",
                 "followers": len(assignments),

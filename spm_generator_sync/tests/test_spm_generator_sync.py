@@ -1612,6 +1612,27 @@ class GeneratorSyncTests(unittest.TestCase):
         self.assertIn(child_record, sync.find_group(manifest, second)["followers"])
         self.assertEqual(sync.relation_index(manifest)[first]["role"], "follower")
 
+    def test_explicit_group_reparent_moves_only_confirmed_members_in_one_manifest(self):
+        manifest = sync.set_master({}, "A")
+        sync.set_master(manifest, "B")
+        sync.assign_follower(manifest, "A", "F", {"Old": "A"})
+        sync.assign_follower(manifest, "A", "G", {"Other": None})
+        sync.assign_follower(manifest, "B", "H", {"X": "B"})
+        before = copy.deepcopy(manifest)
+        with self.assertRaises(sync.SyncError):
+            sync.assign_confirmed_followers(manifest, "B", [("A", {}), ("F", {})])
+        self.assertEqual(manifest, before)
+        assignments = [("A", {"Base": "B"}), ("G", {"Other": None}), ("F", {"Old": "B"})]
+        sync.assign_confirmed_followers(manifest, "B", assignments)
+        group = sync.find_group(manifest, "B")
+        self.assertEqual([g["master"] for g in manifest["groups"]], ["B"])
+        self.assertEqual({row["file"]: row["base_map"] for row in group["followers"]},
+                         {"A": {"Base": "B"}, "F": {"Old": "B"}, "G": {"Other": None}, "H": {"X": "B"}})
+        group["followers"][0]["last_sync"] = "preserve"
+        after = copy.deepcopy(manifest)
+        sync.assign_confirmed_followers(manifest, "B", assignments)
+        self.assertEqual(manifest, after)
+
     def test_master_promotion_applies_base_mapping_colors_without_followers(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -1629,6 +1650,15 @@ class GeneratorSyncTests(unittest.TestCase):
             self.assertTrue(result["changed"])
             self.assertTrue(Path(result["backup_dir"]).is_dir())
 
+            mapping = {"Leaf 2": "Leaf"}
+            sync.assign_follower(manifest, master.name, "child.spm", mapping)
+            group["followers"][0]["last_sync"] = "existing"
+            path = sync.save_manifest(folder, manifest)
+            before = (path.read_bytes(), master.read_bytes())
+            again = sync.promote_master(folder, master.name)
+            self.assertIsNone(again["backup_dir"])
+            self.assertEqual((path.read_bytes(), master.read_bytes()), before)
+
             document = sync.SPMDocument.from_path(master, full=True)
             for base in document.base_nodes():
                 category = group["base_categories"][document.generator_name(base)]
@@ -1637,6 +1667,22 @@ class GeneratorSyncTests(unittest.TestCase):
                     base.findtext("Extra/m_bSetBackgroundIconColor"),
                     "true",
                 )
+
+            # Explicit reapplication respects a custom group palette and the
+            # user's unclassified Base, while leaving the relationship file intact.
+            group["base_categories"].update(Leaf="end", Branch=None)
+            sync.save_manifest(folder, manifest)
+            before_manifest = path.read_bytes()
+            branch_xml = ET.tostring(document.resolve_base("Branch"))
+            leaf_xml = ET.tostring(document.resolve_base("Leaf"))
+            result = sync.promote_master(folder, master.name)
+            self.assertTrue(result["changed"])
+            self.assertTrue(Path(result["backup_dir"]).is_dir())
+            document = sync.SPMDocument.from_path(master)
+            self.assertNotEqual(ET.tostring(document.resolve_base("Leaf")), leaf_xml)
+            self.assertEqual(ET.tostring(document.resolve_base("Branch")), branch_xml)
+            self.assertEqual(path.read_bytes(), before_manifest)
+            self.assertIsNone(sync.promote_master(folder, master.name)["backup_dir"])
 
     def test_master_promotion_rolls_back_spm_and_manifest_on_failure(self):
         with tempfile.TemporaryDirectory() as temp:
