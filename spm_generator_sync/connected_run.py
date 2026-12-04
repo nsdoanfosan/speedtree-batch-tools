@@ -1108,12 +1108,27 @@ def _issue(number: int) -> dict:
     return {"number": int(number), "url": f"{ISSUE_ROOT}/{int(number)}"}
 
 
+def _conflict_evidence(error):
+    if (getattr(error, "reason_token", None) not in {"sync_external_change", "transaction_rollback_failed"}
+            or not getattr(error, "conflicts", ())):
+        return {}
+    details = error.as_dict()
+    return {"reason_token": details["reason_token"], "conflicts": copy.deepcopy(details["conflicts"])}
+
+
 def classify_failure(reason: Any) -> dict:
     text = str(reason or "")
     folded = text.casefold()
     retry_contract = getattr(reason, "connected_retry_contract", None)
     if not isinstance(retry_contract, dict):
         retry_contract = {}
+    if getattr(reason, "reason_token", None) == "sync_external_change":
+        return {
+            "category": "stale_or_superseded_evidence",
+            "automatic_retry": False,
+            "retryable": False,
+            "mapping": {"kind": "fresh_plan_required"},
+        }
     if any(
         token in folded
         for token in (
@@ -1251,9 +1266,11 @@ def execute_with_bounded_publish_retry(
         entry = {"attempt": attempt_number, "reason": reason, "classification": classification}
         if error is not None:
             entry["action_error"] = str(error)
+            entry.update(_conflict_evidence(error))
         attempts.append(entry)
         return {"ok": False, "reason": reason, "classification": classification, "attempts": attempts,
-                "retry_exhausted": False, "ownership_lost": True, "publication_uncertain": True}
+                "retry_exhausted": False, "ownership_lost": True, "publication_uncertain": True,
+                **_conflict_evidence(error)}
     if baseline is not None and not has_stable_digest(baseline):
         reason = (
             "[connected_retry_dependency_unstable] dependency content "
@@ -1387,6 +1404,7 @@ def execute_with_bounded_publish_retry(
                 "attempt": attempt_number,
                 "reason": reason,
                 "classification": classification,
+                **_conflict_evidence(exc),
             }
             attempts.append(attempt)
             emit({
@@ -1404,6 +1422,7 @@ def execute_with_bounded_publish_retry(
                     "reason": reason,
                     "classification": classification,
                     "attempts": attempts,
+                    **_conflict_evidence(exc),
                     "retry_exhausted": bool(
                         classification.get("automatic_retry")
                         and attempt_number >= maximum_attempts
@@ -1615,28 +1634,66 @@ def _separate_manifest_groups(left, right, resources, identities, manifest_cache
         return False
 
 
-def independent_successors_after_unchanged_failure(unit, successors, identities, settings, attempt, owner_check):
-    """Discharge only a shared manifest when the failed transaction left its sealed inputs intact."""
+def _only_observed_spm_changes(unit, expected, actual, conflicts):
+    selector = unit["selector"]
+    owners = {_path_key(Path(selector["folder"]) / name)
+              for name in (selector["master"], *selector["followers"])}
+    paths = {}
+    for conflict in conflicts:
+        path = conflict["path"]
+        key = _path_key(path)
+        if key not in owners:
+            return False
+        before = _input_at(expected, path)
+        after = _input_at(actual, path)
+        observed = conflict["observed_sha256"]
+        expected_sha = conflict["expected_sha256"]
+        if not expected_sha or not observed or observed != after.get("sha256") or observed == expected_sha:
+            return False
+        # At verification/rollback the engine checks its published bytes.
+        # Before any write the expected bytes must still be those in the plan.
+        if conflict["stage"] not in {"verify", "rollback"} and before.get("sha256") != expected_sha:
+            return False
+        paths[key] = {"kind": "file", "path": path}
+    return _identity_rebase_changes(expected, actual, list(paths.values())) is not None
+
+
+def independent_successors_after_failure(unit, successors, identities, settings, attempt, owner_check):
+    """Return independent siblings and the actual failed-unit identity they must preserve."""
     if (unit["stage"] != "generator_sync" or attempt.get("ownership_lost")
             or attempt.get("classification", {}).get("mapping", {}).get("kind") == "rollback_integrity_failure"
             or not callable(owner_check) or not owner_check()):
-        return []
+        return [], None
     peers = [peer for peer in successors if peer["stage"] == "generator_sync"
              and _path_key(peer["selector"]["folder"]) == _path_key(unit["selector"]["folder"])]
     if not peers:
-        return []
+        return [], None
     expected = identities[unit["unit_id"]]
     actual = dependency_identity(unit, settings, refresh_execution_identity=True)
-    if not actual["stable"] or not expected["stable"] or expected["digest"] != actual["digest"]:
-        return []
+    if not actual["stable"] or not expected["stable"]:
+        return [], None
+    if attempt.get("conflicts"):
+        if (attempt.get("reason_token") != "sync_external_change"
+                or not _only_observed_spm_changes(unit, expected, actual, attempt["conflicts"])):
+            return [], None
+    elif expected["digest"] != actual["digest"]:
+        return [], None
     allowed = []
     manifests, verified = {}, set()
+    live_identities = {**identities, unit["unit_id"]: actual}
     for peer in peers:
         overlaps = _overlapping_resources(unit["resource_sets"], peer["resource_sets"])
         resources = _unique_paths(resource["path"] for pair in overlaps for resource in pair)
-        if _separate_manifest_groups(unit, peer, resources, identities, manifests, verified):
+        if _separate_manifest_groups(unit, peer, resources, live_identities, manifests, verified):
             allowed.append(peer["unit_id"])
-    return allowed if owner_check() else []
+    return (allowed, actual) if allowed and owner_check() else ([], None)
+
+
+def independent_successors_after_unchanged_failure(unit, successors, identities, settings, attempt, owner_check):
+    if attempt.get("conflicts"):
+        return []
+    peers, _ = independent_successors_after_failure(unit, successors, identities, settings, attempt, owner_check)
+    return peers
 
 
 def validate_failed_retry_plan(
@@ -1918,7 +1975,7 @@ def shared_queue_result(
     payload: Optional[Mapping[str, Any]],
     local_job_id: Any,
     *,
-    error: Optional[str] = None,
+    error: str | BaseException | None = None,
     termination_state: Optional[str] = None,
 ) -> dict:
     payload = dict(payload or {})
@@ -1954,6 +2011,7 @@ def shared_queue_result(
         result["termination_state"] = str(termination_state)
     if error:
         result["error"] = str(error)
+        result.update(_conflict_evidence(error))
     return result
 
 

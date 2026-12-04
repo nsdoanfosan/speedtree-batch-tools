@@ -1459,6 +1459,88 @@ class ConnectedRunContractTests(unittest.TestCase):
             (folder / "f.spm").write_bytes(b"unrestored")
             self.assertEqual(remaining(True, "fixture write failed"), [])
 
+    def test_only_recorded_external_spm_bytes_may_be_preserved_for_independent_peers(self):
+        import connected_run as contract
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            masters = ["a.spm", "b.spm", "c.spm"]
+            children = ["fa.spm", "fb.spm", "fc.spm"]
+            groups = [{"master": master, "followers": [{"file": child}]}
+                      for master, child in zip(masters, children)]
+            for name in [*masters, *children]:
+                (folder / name).write_bytes(name.encode())
+            (folder / "spm_generator_sync.json").write_text(json.dumps({"groups": groups}))
+            units = connected_unit_records([
+                {"folder": folder, "master": master, "names": [child]}
+                for master, child in zip(masters, children)
+            ], [])
+            unit, *peers = units
+            planned = scope_dependency_identities(units, {})
+            target = folder / children[0]
+            original = hashlib.sha256(target.read_bytes()).hexdigest()
+            target.write_bytes(b"external edit")
+            external = hashlib.sha256(target.read_bytes()).hexdigest()
+            published = hashlib.sha256(b"sync wrote this version").hexdigest()
+
+            def release(stage, expected, observed):
+                attempt = {
+                    "reason_token": "sync_external_change",
+                    "conflicts": [{"path": str(target), "stage": stage,
+                                   "expected_sha256": expected, "observed_sha256": observed}],
+                }
+                live = contract.dependency_identity(unit, {})
+                with mock.patch.object(contract, "dependency_identity", return_value=live):
+                    return contract.independent_successors_after_failure(
+                        unit, peers, planned, {}, attempt, lambda: True)
+
+            for stage, expected in (("backup", original), ("verify", published), ("rollback", published)):
+                with self.subTest(stage=stage):
+                    released, identity = release(stage, expected, external)
+                    self.assertEqual(released, [peer["unit_id"] for peer in peers])
+                    self.assertNotEqual(identity["digest"], planned[unit["unit_id"]]["digest"])
+                    self.assertEqual(contract._input_at(identity, target)["sha256"], external)
+
+            self.assertEqual(release("backup", published, external), ([], None))
+            self.assertEqual(release("verify", published, original), ([], None))
+            master = folder / masters[0]
+            master.write_bytes(b"another unreported change")
+            self.assertEqual(release("backup", original, external), ([], None))
+            master.write_bytes(masters[0].encode())
+            target.unlink()
+            self.assertEqual(release("backup", original, None), ([], None))
+            os.link(folder / children[1], target)
+            linked_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+            self.assertEqual(release("rollback", published, linked_hash), ([], None))
+
+    def test_structured_conflict_survives_attempt_checkpoint_and_lease_loss(self):
+        class Conflict(RuntimeError):
+            reason_token = "sync_external_change"
+            conflicts = ({"path": "target.spm", "stage": "backup",
+                          "expected_sha256": "old", "observed_sha256": "external"},)
+
+            def as_dict(self):
+                return {"reason_token": self.reason_token, "conflicts": list(self.conflicts)}
+
+        for lose_owner in (True, False):
+            with self.subTest(lose_owner=lose_owner):
+                owned = [True]
+                events = []
+                def action():
+                    owned[0] = not lose_owner
+                    raise Conflict("an external application saved the target")
+
+                result = execute_with_bounded_publish_retry(
+                    action, capture_identity=lambda: {"stable": True, "digest": "baseline"},
+                    ownership_is_current=lambda: owned[0], on_attempt_event=events.append)
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["classification"]["automatic_retry"])
+                self.assertEqual(result.get("ownership_lost", False), lose_owner)
+                self.assertEqual(result["conflicts"], list(Conflict.conflicts))
+                self.assertEqual(result["attempts"][-1]["reason_token"], Conflict.reason_token)
+                if not lose_owner:
+                    self.assertEqual(events[-1]["conflicts"], list(Conflict.conflicts))
+
     def test_exact_report_identity_rejects_tampering(self):
         with tempfile.TemporaryDirectory() as temporary:
             copied = Path(temporary) / "partial.json"

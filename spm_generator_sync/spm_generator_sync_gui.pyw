@@ -43,7 +43,7 @@ from connected_run import (
     connected_unit_records,
     dependency_identity,
     execute_with_bounded_publish_retry,
-    independent_successors_after_unchanged_failure,
+    independent_successors_after_failure,
     legacy_or_current_summary,
     load_exact_report,
     new_unit_results,
@@ -2016,9 +2016,9 @@ class App:
                     f"독립 관계 적용 {index}/{total}",
                     int(90 * index / max(1, total)),
                 )
-                manifest = engine.load_manifest(folder)
+                manifest, fingerprint = engine.load_manifest_snapshot(folder)
                 engine.set_independent(manifest, names)
-                engine.save_manifest(folder, manifest)
+                engine.save_manifest(folder, manifest, expected_fingerprint=fingerprint)
             return {"status": "completed", "folders": total}
 
         self._start_job(
@@ -2410,7 +2410,7 @@ class App:
 
         def apply(report):
             report("Base 매핑 manifest 다시 확인 중...", 25)
-            manifest = engine.load_manifest(item["folder"])
+            manifest, fingerprint = engine.load_manifest_snapshot(item["folder"])
             group = engine.find_group(manifest, item["master"])
             follower = next(
                 row
@@ -2421,7 +2421,7 @@ class App:
             follower["base_map_confirmed"] = True
             follower["last_master_hash"] = None
             follower["last_target_hash"] = None
-            engine.save_manifest(item["folder"], manifest)
+            engine.save_manifest(item["folder"], manifest, expected_fingerprint=fingerprint)
             return {"status": "completed"}
 
         self._start_job(
@@ -2446,13 +2446,13 @@ class App:
 
         def apply(report):
             report("Base 분류 manifest 다시 확인 중...", 25)
-            manifest = engine.load_manifest(item["folder"])
+            manifest, fingerprint = engine.load_manifest_snapshot(item["folder"])
             group = engine.find_group(manifest, item["file"])
             group["base_categories"] = categories
             for follower in group.get("followers", []):
                 follower["last_master_hash"] = None
                 follower["last_target_hash"] = None
-            engine.save_manifest(item["folder"], manifest)
+            engine.save_manifest(item["folder"], manifest, expected_fingerprint=fingerprint)
             return {"status": "completed"}
 
         self._start_job(
@@ -2744,6 +2744,23 @@ class App:
                 receipt
             )
 
+    @staticmethod
+    def _failed_unit_continuation(unit, successors, identities, settings, attempt, report, guards, failure):
+        if attempt.get("conflicts"):
+            failure.update(reason_token=attempt["reason_token"], conflicts=copy.deepcopy(attempt["conflicts"]))
+        peers, protected = independent_successors_after_failure(
+            unit, successors, identities, settings, attempt, getattr(report, "ownership_is_current", None),
+        )
+        if peers:
+            field = "preserved_dependency_digest" if attempt.get("conflicts") else "unchanged_dependency_digest"
+            failure[field] = protected["digest"]
+            failure["independent_successor_ids"] = peers
+            guards[unit["unit_id"]] = {"peers": set(peers), "identity": protected}
+
+    @staticmethod
+    def _guarded_failures_for(unit, guards):
+        return {uid: entry["identity"] for uid, entry in guards.items() if unit["unit_id"] in entry["peers"]}
+
     def _finish_connected_payload(
         self,
         payload,
@@ -2991,12 +3008,11 @@ class App:
             cancelled_exc = None
             forced_status = None
             unavailable = []
-            released_predecessors = {}
-            failed_baselines = {}
+            failed_guards = {}
             plan_order = [row["unit_id"] for row in runtime_units]
             for unit_index, unit in enumerate(runtime_units):
-                released = released_predecessors.get(unit["unit_id"], ())
-                blockers = [uid for uid in blocking_predecessors(unit, unavailable) if uid not in released]
+                guard = self._guarded_failures_for(unit, failed_guards)
+                blockers = [uid for uid in blocking_predecessors(unit, unavailable) if uid not in guard]
                 if blockers:
                     update_unit_result(
                         payload["unit_results"], unit["unit_id"],
@@ -3004,11 +3020,10 @@ class App:
                     )
                     unavailable.append(unit)
                     continue
-                guard = {uid: failed_baselines[uid] for uid in released}
                 if guard:
                     try:
                         validate_preserved_unit_identities(
-                            runtime_units, plan_order, guard, settings, protected_outcome="unchanged failed"
+                            runtime_units, plan_order, guard, settings, protected_outcome="failed"
                         )
                     except RetryPlanInvalid as exc:
                         payload["retry_invalidated"] = list(exc.reasons)
@@ -3166,17 +3181,10 @@ class App:
                                 ) or ()
                             ),
                         })
-                    independent = independent_successors_after_unchanged_failure(
-                        unit, runtime_units[unit_index + 1:], execution_identities, settings, attempt,
-                        getattr(report, "ownership_is_current", None),
+                    self._failed_unit_continuation(
+                        unit, runtime_units[unit_index + 1:], execution_identities, settings,
+                        attempt, report, failed_guards, failure,
                     )
-                    if independent:
-                        uid = unit["unit_id"]
-                        failed_baselines[uid] = execution_identities[uid]
-                        failure["unchanged_dependency_digest"] = failed_baselines[uid]["digest"]
-                        failure["independent_successor_ids"] = independent
-                        for successor in independent:
-                            released_predecessors.setdefault(successor, []).append(uid)
                     payload["failures"].append(failure)
                     update_unit_result(
                         payload["unit_results"],
@@ -3190,13 +3198,14 @@ class App:
                 if guard and not forced_status:
                     try:
                         guarded = validate_preserved_unit_identities(
-                            runtime_units, plan_order, guard, settings, protected_outcome="unchanged failed",
-                            manifest_writer=unit, manifest_peers=released,
+                            runtime_units, plan_order, guard, settings, protected_outcome="failed",
+                            manifest_writer=unit, manifest_peers=guard,
                             manifest_publication=(
                                 attempt["result"].get("manifest_publication") if attempt["ok"] else None
                             ),
                         )
-                        failed_baselines.update(guarded)
+                        for uid in guard:
+                            failed_guards[uid]["identity"] = guarded[uid]
                     except RetryPlanInvalid as exc:
                         payload["retry_invalidated"] = list(exc.reasons)
                         forced_status = "stale"
@@ -3491,11 +3500,22 @@ class App:
             )
             unavailable = []
             retried_successes = []
+            failed_guards = {}
             for retry_index, unit in enumerate(plan["units"]):
-                blockers = blocking_predecessors(unit, unavailable)
+                guard = self._guarded_failures_for(unit, failed_guards)
+                blockers = [uid for uid in blocking_predecessors(unit, unavailable) if uid not in guard]
                 if blockers:
                     unavailable.append(unit)
                     continue
+                if guard:
+                    try:
+                        validate_preserved_unit_identities(
+                            runtime_units, expected_order, guard, settings, protected_outcome="failed"
+                        )
+                    except RetryPlanInvalid as exc:
+                        payload["retry_invalidated"] = list(exc.reasons)
+                        forced_status = "stale"
+                        break
                 baseline = retry_execution_identities[unit["unit_id"]]
                 current = dependency_identity(unit, settings)
                 if current.get("digest") != baseline.get("digest"):
@@ -3653,6 +3673,10 @@ class App:
                                 ) or ()
                             ],
                         })
+                    self._failed_unit_continuation(
+                        unit, plan["units"][retry_index + 1:], retry_execution_identities,
+                        settings, attempt, report, failed_guards, failure,
+                    )
                     update_unit_result(
                         payload["unit_results"],
                         unit["unit_id"],
@@ -3681,8 +3705,10 @@ class App:
                     guarded_identities = copy.deepcopy(
                         protected_success_identities
                     )
+                    guarded_identities.update(guard)
                     for remaining_unit in plan["units"][retry_index + 1:]:
-                        if blocking_predecessors(remaining_unit, unavailable):
+                        released = self._guarded_failures_for(remaining_unit, failed_guards)
+                        if any(uid not in released for uid in blocking_predecessors(remaining_unit, unavailable)):
                             continue
                         guarded_identities[remaining_unit["unit_id"]] = (
                             copy.deepcopy(retry_execution_identities[
@@ -3696,11 +3722,13 @@ class App:
                         settings,
                         capture_unit_ids=(unit["unit_id"],),
                         manifest_writer=unit,
-                        manifest_peers=plan.get("manifest_peers", {}).get(unit["unit_id"], ()),
+                        manifest_peers=set(plan.get("manifest_peers", {}).get(unit["unit_id"], ())) | set(guard),
                         manifest_publication=(
                             attempt["result"].get("manifest_publication") if attempt["ok"] else None
                         ),
                     )
+                    for uid in guard:
+                        failed_guards[uid]["identity"] = post_identities[uid]
                     if attempt["ok"]:
                         for peer in peer_ids:
                             if peer in protected_success_identities:
@@ -4180,7 +4208,7 @@ class App:
                             result=shared_queue_result(
                                 exception_payload,
                                 job["id"],
-                                error=str(exc),
+                                error=exc,
                                 termination_state=getattr(
                                     exc, "termination_state", None
                                 ),

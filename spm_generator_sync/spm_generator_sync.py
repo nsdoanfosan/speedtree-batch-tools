@@ -37,6 +37,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import xml.parsers.expat
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -47,6 +48,7 @@ REPO_DIR = TOOL_DIR.parent
 if str(REPO_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_DIR))
 
+from shared_job_queue import InterprocessMutex
 from speedtree_legacy_cluster_contract import inspect_legacy_cluster_state
 from speedtree_legacy_cluster_contract import FOREGROUND_TAGS
 from atlas_manifest_resolver import (
@@ -147,13 +149,32 @@ class SyncCancelled(SyncError):
         }
 
 
+class SyncConflictError(SyncError):
+    """The on-disk version belongs to another writer; retain it in place."""
+
+    reason_token = "sync_external_change"
+
+    def __init__(self, conflicts):
+        self.conflicts = tuple(dict(item) for item in conflicts)
+        evidence = ", ".join(f"{row['stage']} {row['path']}" for row in self.conflicts)
+        super().__init__(f"[{self.reason_token}] 다른 작업이 파일을 수정했습니다: {evidence}")
+
+    def as_dict(self):
+        return {"reason_token": self.reason_token, "conflicts": list(self.conflicts)}
+
+
 class TransactionRollbackError(SyncError):
     """A transaction failed and at least one restore step also failed."""
 
     reason_token = "transaction_rollback_failed"
 
-    def __init__(self, original: BaseException, rollback_errors: list[dict]):
-        self.original_error = f"{type(original).__name__}: {original}"
+    def __init__(self, original: BaseException, rollback_errors: list[dict], conflicts=()):
+        self.conflicts = tuple(conflicts)
+        if isinstance(original, TransactionRollbackError):
+            self.original_error = original.original_error
+            rollback_errors = [*original.rollback_errors, *rollback_errors]
+        else:
+            self.original_error = f"{type(original).__name__}: {original}"
         self.rollback_errors = tuple(dict(item) for item in rollback_errors)
         evidence = "; ".join(
             f"{item['operation']}:{item['path']}:{item['error']}"
@@ -163,6 +184,10 @@ class TransactionRollbackError(SyncError):
             f"[{self.reason_token}] original={self.original_error}; "
             f"rollback={evidence}"
         )
+
+    def as_dict(self):
+        return {"reason_token": self.reason_token, "original_error": self.original_error,
+                "rollback_errors": list(self.rollback_errors), "conflicts": list(self.conflicts)}
 
 
 def _raise_if_cancelled(cancel_requested) -> None:
@@ -242,33 +267,160 @@ def _spm_fingerprint(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _assert_spm_unchanged(fingerprints: dict[Path, str]) -> None:
-    """Refuse to overwrite SPMs another tool rewrote while this run computed.
+def _fingerprint_or_absent(path):
+    try:
+        return _spm_fingerprint(path)
+    except FileNotFoundError:
+        return None
 
-    Patches are built from the bytes read at plan time and the SpeedTree
-    preflight between then and the write can run for minutes, so a Cluster
-    relationship ON/OFF or a second sync finishing in that window would
-    otherwise be silently reverted by this transaction's stale text.
-    """
-    drifted = [
-        path for path, digest in fingerprints.items()
-        if not path.is_file() or _spm_fingerprint(path) != digest
-    ]
-    if drifted:
-        raise SyncError(
-            "동기화를 계산하는 동안 다른 작업이 같은 SPM을 수정했습니다. "
-            "원본을 덮어쓰지 않고 중단합니다: "
-            + ", ".join(path.name for path in drifted)
-            + "\nCluster 관계 ON/OFF 등 다른 도구가 끝난 뒤 다시 실행하세요."
-        )
+
+def _conflict(path, expected, observed, stage):
+    return SyncConflictError([{"path": str(Path(path).absolute()), "stage": stage,
+                               "expected_sha256": expected, "observed_sha256": observed}])
+
+
+def _assert_version(path, expected, stage):
+    observed = _fingerprint_or_absent(path)
+    if observed != expected:
+        raise _conflict(path, expected, observed, stage)
+
+
+def _assert_spm_unchanged(fingerprints: dict[Path, str], stage="preflight") -> None:
+    for path, expected in fingerprints.items():
+        _assert_version(path, expected, stage)
+
+
+def _spm_bytes(text: str, compressed: bool) -> bytes:
+    payload = text.encode("utf-8")
+    return gzip.compress(payload, compresslevel=9, mtime=0) if compressed else payload
 
 
 def write_spm_text(path: Path, text: str, compressed: bool) -> None:
-    path = Path(path)
-    payload = text.encode("utf-8")
-    if compressed:
-        payload = gzip.compress(payload, compresslevel=9, mtime=0)
-    path.write_bytes(payload)
+    Path(path).write_bytes(_spm_bytes(text, compressed))
+
+
+@contextmanager
+def _locked_existing_file(path):
+    """Pin the actual file while comparing and updating it; never reopen by name."""
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                           ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        # OPEN_EXISTING / FILE_SHARE_READ allows existing read handles while
+        # denying competing writes and replacement of the checked directory entry.
+        access = 0x80000000 | 0x40000000
+        handle = create(str(path), access, 1, None, 3, 0, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        flags = os.O_RDWR | os.O_BINARY
+        try:
+            fd = msvcrt.open_osfhandle(handle, flags)
+        except BaseException:
+            kernel.CloseHandle(wintypes.HANDLE(handle))
+            raise
+        with os.fdopen(fd, "r+b", buffering=0) as stream:
+            class Overlapped(ctypes.Structure):
+                _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                            ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                            ("hEvent", wintypes.HANDLE)]
+
+            # Lock the full range, including any newly appended bytes. Readers
+            # may keep the file open; they cannot read a partially written SPM.
+            offset = Overlapped()
+            if not kernel.LockFileEx(wintypes.HANDLE(handle), 3, 0, wintypes.DWORD(-1),
+                                     wintypes.DWORD(-1), ctypes.byref(offset)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            yield stream
+    else:
+        import fcntl
+        with path.open("r+b", buffering=0) as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield stream
+
+
+def _write_locked_bytes(stream, payload):
+    stream.seek(0)
+    if stream.write(payload) != len(payload):
+        raise OSError("incomplete Sync write")
+    stream.truncate()
+    os.fsync(stream.fileno())
+
+
+def _publish_file(path, expected, payload, stage):
+    """Compare against the opened SPM, updating exactly that file version."""
+    try:
+        with _locked_existing_file(path) as stream:
+            before = stream.read()
+            observed = hashlib.sha256(before).hexdigest()
+            if observed != expected:
+                raise _conflict(path, expected, observed, stage)
+            if os.name != "nt" and not os.path.samestat(os.fstat(stream.fileno()), path.stat()):
+                raise _conflict(path, expected, _fingerprint_or_absent(path), stage)
+            if payload != before:
+                try:
+                    _write_locked_bytes(stream, payload)
+                except Exception as original:
+                    try:
+                        _write_locked_bytes(stream, before)
+                    except Exception as restore:
+                        raise TransactionRollbackError(original, [{"operation": "restore_write",
+                            "path": str(path), "error": str(restore)}]) from original
+                    raise
+    except FileNotFoundError as exc:
+        raise _conflict(path, expected, None, stage) from exc
+
+
+class _SyncWrites:
+    """Keep rollback ownership only after the guarded publication succeeded."""
+
+    def __init__(self):
+        self.written = []
+
+    def publish(self, path, expected, payload, backup):
+        published = hashlib.sha256(payload).hexdigest()
+        _publish_file(path, expected, payload, "publish")
+        if published != expected:
+            self.written.append((path, published, backup, expected))
+        return published
+
+    def rollback(self, original):
+        conflicts = list(getattr(original, "conflicts", ()))
+        failures = []
+        for path, published, backup, expected in reversed(self.written):
+            try:
+                # If an editor already owns the name, its bytes take precedence
+                # even when our backup has independently become unavailable.
+                _assert_version(path, published, "rollback")
+                prior = backup.read_bytes()
+                if hashlib.sha256(prior).hexdigest() != expected:
+                    raise OSError(f"Sync backup no longer matches its snapshot: {backup}")
+                _publish_file(path, published, prior, "rollback")
+            except SyncConflictError as exc:
+                conflicts.extend(exc.conflicts)
+            except Exception as exc:
+                failures.append({"operation": "restore_spm",
+                                 "path": str(path), "error": f"{type(exc).__name__}: {exc}"})
+        additional_conflicts = len(conflicts) > len(getattr(original, "conflicts", ()))
+        if failures or (additional_conflicts and isinstance(original, TransactionRollbackError)):
+            raise TransactionRollbackError(original, failures, conflicts) from original
+        if additional_conflicts:
+            raise SyncConflictError(conflicts) from original
+
+
+def _copy_verified_backup(path, backup, expected):
+    try:
+        shutil.copy2(path, backup)
+    except FileNotFoundError:
+        _assert_version(path, expected, "backup")
+        raise
+    observed = _spm_fingerprint(backup)
+    if observed != expected:
+        raise _conflict(path, expected, observed, "backup")
 
 
 def _section_match(text: str, tag: str):
@@ -3128,17 +3280,9 @@ def load_manifest(folder: Path) -> dict:
 def _assert_manifest_unchanged(
     folder: Path,
     expected_fingerprint: str | None,
+    stage="preflight",
 ) -> None:
-    path = Path(folder) / MANIFEST_NAME
-    if not path.exists():
-        current_fingerprint = None
-    else:
-        _manifest, current_fingerprint = load_manifest_snapshot(folder)
-    if current_fingerprint != expected_fingerprint:
-        raise SyncError(
-            "동기화를 계산하는 동안 다른 작업이 관계 설정 파일을 "
-            f"수정했습니다. 변경을 덮어쓰지 않고 중단합니다: {path}"
-        )
+    _assert_version(Path(folder) / MANIFEST_NAME, expected_fingerprint, stage)
 
 
 def _manifest_bytes(manifest: dict) -> bytes:
@@ -3146,13 +3290,29 @@ def _manifest_bytes(manifest: dict) -> bytes:
     return (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").replace("\n", os.linesep).encode("utf-8")
 
 
-def save_manifest(folder: Path, manifest: dict) -> Path:
+_UNCONDITIONAL_MANIFEST = object()
+
+
+def save_manifest(folder: Path, manifest: dict, *, expected_fingerprint=_UNCONDITIONAL_MANIFEST) -> Path:
     folder = Path(folder)
     path = folder / MANIFEST_NAME
     temporary = folder / f".{MANIFEST_NAME}.{uuid.uuid4().hex}.tmp"
     try:
         temporary.write_bytes(_manifest_bytes(manifest))
-        os.replace(temporary, path)
+        with InterprocessMutex(path, timeout=10).acquire():
+            if expected_fingerprint is not _UNCONDITIONAL_MANIFEST:
+                _assert_version(path, expected_fingerprint, "publish")
+            if expected_fingerprint is None:
+                # An external program may create the manifest after the check.
+                try:
+                    if os.name == "nt":
+                        os.rename(temporary, path)
+                    else:
+                        os.link(temporary, path)
+                except FileExistsError as exc:
+                    raise _conflict(path, None, _fingerprint_or_absent(path), "publish") from exc
+            else:
+                os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
     return path
@@ -3257,10 +3417,7 @@ def promote_master(
         master_path
     )
     if current_fingerprint != document.source_fingerprint:
-        raise SyncError(
-            "마스터 승격을 계산하는 동안 다른 작업이 같은 SPM을 "
-            f"수정했습니다. 원본을 덮어쓰지 않고 중단합니다: {filename}"
-        )
+        raise _conflict(master_path, document.source_fingerprint, current_fingerprint, "preflight")
     changed = rendered != original_text
 
     validate_xml_text(rendered)
@@ -3283,39 +3440,32 @@ def promote_master(
     backup_dir = folder / BACKUP_SUBDIR / f"master_promotion_{stamp}"
     backup_dir.mkdir(parents=True, exist_ok=False)
     master_backup = backup_dir / f"01_{filename}"
-    shutil.copy2(master_path, master_backup)
-
+    _copy_verified_backup(master_path, master_backup, document.source_fingerprint)
     manifest_path = folder / MANIFEST_NAME
-    manifest_existed = manifest_path.is_file()
     manifest_backup = backup_dir / f"00_{MANIFEST_NAME}"
-    if manifest_existed:
-        shutil.copy2(manifest_path, manifest_backup)
+    if manifest_fingerprint is not None:
+        _copy_verified_backup(manifest_path, manifest_backup, manifest_fingerprint)
 
-    manifest_write_attempted = False
+    writes = _SyncWrites()
+    current_master = document.source_fingerprint
     try:
         if changed:
-            _assert_spm_unchanged({
-                master_path: document.source_fingerprint,
-            })
             _assert_manifest_unchanged(folder, manifest_fingerprint)
-            write_spm_text(master_path, rendered, compressed)
+            payload = _spm_bytes(rendered, compressed)
+            current_master = writes.publish(master_path, document.source_fingerprint, payload, master_backup)
             written, written_compressed = read_spm_text(master_path)
             if written != rendered or written_compressed != compressed:
+                _assert_version(master_path, current_master, "verify")
                 raise SyncError(f"저장 후 바이트 검증 실패: {filename}")
             SPMDocument(master_path, written, compressed, full=True).validate()
             if verify_callback is not None:
                 verify_callback(master_path)
+        _assert_version(master_path, current_master, "verify")
         _assert_manifest_unchanged(folder, manifest_fingerprint)
         if not was_master:
-            manifest_write_attempted = True
-            save_manifest(folder, manifest)
-    except Exception:
-        shutil.copy2(master_backup, master_path)
-        if manifest_write_attempted:
-            if manifest_existed and manifest_backup.is_file():
-                shutil.copy2(manifest_backup, manifest_path)
-            elif not manifest_existed:
-                manifest_path.unlink(missing_ok=True)
+            save_manifest(folder, manifest, expected_fingerprint=manifest_fingerprint)
+    except Exception as exc:
+        writes.rollback(exc)
         raise
 
     return {
@@ -3393,7 +3543,7 @@ def save_follower_assignments(folder, manifest, fingerprint, master, assignments
     assign_confirmed_followers(updated, master, assignments)
     _assert_manifest_unchanged(folder, fingerprint)
     if updated != manifest:
-        save_manifest(folder, updated)
+        save_manifest(folder, updated, expected_fingerprint=fingerprint)
     return updated
 
 
@@ -3654,10 +3804,10 @@ def apply_pass_repair_transaction(
             [(spm_path, rendered, document.compressed)],
             verify_callback,
         )
-    if spm_path.read_bytes() != original_bytes:
-        raise SyncError(
-            f"사전검사 중 파일이 변경되어 Pass 복구를 중단했습니다: {spm_path.name}"
-        )
+    expected = hashlib.sha256(original_bytes).hexdigest()
+    if expected != document.source_fingerprint:
+        raise _conflict(spm_path, expected, document.source_fingerprint, "preflight")
+    _assert_version(spm_path, expected, "preflight")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_dir = spm_path.parent / BACKUP_SUBDIR / f"pass_repair_{stamp}"
@@ -3666,7 +3816,7 @@ def apply_pass_repair_transaction(
     temporary = spm_path.with_name(
         f".__spm_pass_repair_{uuid.uuid4().hex[:10]}_{spm_path.name}"
     )
-    replaced_original = False
+    writes = _SyncWrites()
     try:
         write_spm_text(temporary, rendered, document.compressed)
         candidate_text, candidate_compressed = read_spm_text(temporary)
@@ -3675,28 +3825,22 @@ def apply_pass_repair_transaction(
         )
         candidate.validate(candidate_text)
 
-        shutil.copy2(spm_path, spm_backup)
-        if spm_backup.read_bytes() != original_bytes:
-            raise SyncError(
-                f"백업 직전 파일이 변경되어 Pass 복구를 중단했습니다: {spm_path.name}"
-            )
+        _copy_verified_backup(spm_path, spm_backup, expected)
         autosave_path = spm_path.with_name(f"~{spm_path.stem}.sbk")
         if autosave_path.is_file():
             shutil.copy2(autosave_path, backup_dir / f"02_{autosave_path.name}")
-        # Keep the final comparison adjacent to the atomic replacement so an
-        # open Modeler or OneDrive update is far less likely to be overwritten.
-        if spm_path.read_bytes() != original_bytes:
-            raise SyncError(
-                f"저장 직전 파일이 변경되어 Pass 복구를 중단했습니다: {spm_path.name}"
-            )
+        published = _spm_fingerprint(temporary)
+        # Publish the already validated sibling in one rename. If a later
+        # check fails, restore the backup only while this publication is current.
+        _assert_version(spm_path, expected, "publish")
         os.replace(temporary, spm_path)
-        replaced_original = True
+        writes.written.append((spm_path, published, spm_backup, expected))
         written_text, written_compressed = read_spm_text(spm_path)
         written = SPMDocument(spm_path, written_text, written_compressed, full=True)
         written.validate(written_text)
-    except Exception:
-        if replaced_original:
-            shutil.copy2(spm_backup, spm_path)
+        _assert_version(spm_path, published, "verify")
+    except Exception as exc:
+        writes.rollback(exc)
         raise
     finally:
         temporary.unlink(missing_ok=True)
@@ -3893,6 +4037,15 @@ def build_group_sync_plans(
     }
 
 
+def _report_committed(result, callback, message):
+    if callback is not None:
+        try:
+            callback(message, 100)
+        except Exception as exc:
+            result["progress_warning"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
 def apply_group_transaction(
     folder: Path,
     master_name: str,
@@ -4028,15 +4181,13 @@ def apply_group_transaction(
         _assert_spm_unchanged(plan_fingerprints)
         _assert_manifest_unchanged(folder, manifest_fingerprint)
         _raise_if_cancelled(cancel_requested)
-        save_manifest(folder, manifest)
-        if progress_callback is not None:
-            progress_callback("이미 최신 · 관계 정보 확인 완료", 100)
-        return {
+        save_manifest(folder, manifest, expected_fingerprint=manifest_fingerprint)
+        return _report_committed({
             "status": "up_to_date", "changed_files": [], "backup_dir": None,
             "manifest_publication": publication(),
             "plans": plans, "master_hash": master_hash,
             "scale_skipped": scale_skipped,
-        }
+        }, progress_callback, "이미 최신 · 관계 정보 확인 완료")
 
     # All in-memory patches must be valid before the first filesystem mutation.
     for path, text, _compressed in patches:
@@ -4080,8 +4231,9 @@ def apply_group_transaction(
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_dir = folder / BACKUP_SUBDIR / f"generator_sync_{stamp}"
     backup_dir.mkdir(parents=True, exist_ok=False)
-    backups: list[tuple[Path, Path]] = []
-    manifest_write_attempted = False
+    backups = {}
+    writes = _SyncWrites()
+    expected_versions = dict(plan_fingerprints)
     manifest_path = folder / MANIFEST_NAME
     manifest_existed = manifest_fingerprint is not None
     manifest_backup = backup_dir / f"00_{MANIFEST_NAME}"
@@ -4096,14 +4248,14 @@ def apply_group_transaction(
                 )
             _raise_if_cancelled(cancel_requested)
             backup = backup_dir / f"{index:02d}_{path.name}"
-            shutil.copy2(path, backup)
-            backups.append((path, backup))
-        if manifest_path.is_file():
-            shutil.copy2(manifest_path, manifest_backup)
+            _copy_verified_backup(path, backup, plan_fingerprints[path])
+            backups[path] = backup
+        if manifest_existed:
+            _copy_verified_backup(manifest_path, manifest_backup, manifest_fingerprint)
         # The master remains read-only, but must still be the exact source
         # snapshot used to calculate every follower patch.
-        _assert_spm_unchanged(plan_fingerprints)
-        _assert_manifest_unchanged(folder, manifest_fingerprint)
+        _assert_spm_unchanged(plan_fingerprints, stage="backup")
+        _assert_manifest_unchanged(folder, manifest_fingerprint, stage="backup")
         for index, (path, text, compressed) in enumerate(patches, start=1):
             _raise_if_cancelled(cancel_requested)
             if progress_callback is not None:
@@ -4112,14 +4264,17 @@ def apply_group_transaction(
                     86 + round(8 * index / max(1, len(patches))),
                 )
             _raise_if_cancelled(cancel_requested)
-            write_spm_text(path, text, compressed)
+            payload = _spm_bytes(text, compressed)
+            expected_versions[path] = writes.publish(path, plan_fingerprints[path], payload, backups[path])
             _raise_if_cancelled(cancel_requested)
-        for path, text, _compressed in patches:
-            written, _ = read_spm_text(path)
-            if written != text:
+        for path, text, compressed in patches:
+            written, saved_compressed, saved_hash = read_spm_snapshot(path)
+            if saved_hash != expected_versions[path]:
+                raise _conflict(path, expected_versions[path], saved_hash, "verify")
+            if written != text or saved_compressed != compressed:
                 raise SyncError(f"저장 후 바이트 검증 실패: {path.name}")
             validate_xml_text(written)
-            SPMDocument(path, written, path.read_bytes().startswith(b"\x1f\x8b"), full=True).validate()
+            SPMDocument(path, written, saved_compressed, full=True).validate()
 
         # Custom callbacks are retained as post-write transaction tests.  The
         # built-in SpeedTree path has already verified identical temp bytes.
@@ -4148,54 +4303,13 @@ def apply_group_transaction(
             )
         _assert_manifest_unchanged(folder, manifest_fingerprint)
         _raise_if_cancelled(cancel_requested)
-        manifest_write_attempted = True
-        save_manifest(folder, manifest)
-        if progress_callback is not None:
-            progress_callback("관계 정보 저장 완료", 100)
+        for path, expected in expected_versions.items():
+            _assert_version(path, expected, "verify")
+        save_manifest(folder, manifest, expected_fingerprint=manifest_fingerprint)
     except Exception as original_exc:
-        rollback_errors = []
-        for path, backup in backups:
-            if backup.exists():
-                try:
-                    shutil.copy2(backup, path)
-                except Exception as rollback_exc:
-                    rollback_errors.append({
-                        "operation": "restore_spm",
-                        "path": str(path),
-                        "error": (
-                            f"{type(rollback_exc).__name__}: {rollback_exc}"
-                        ),
-                    })
-        if manifest_write_attempted:
-            if manifest_existed and manifest_backup.is_file():
-                try:
-                    shutil.copy2(manifest_backup, manifest_path)
-                except Exception as rollback_exc:
-                    rollback_errors.append({
-                        "operation": "restore_manifest",
-                        "path": str(manifest_path),
-                        "error": (
-                            f"{type(rollback_exc).__name__}: {rollback_exc}"
-                        ),
-                    })
-            elif not manifest_existed:
-                try:
-                    manifest_path.unlink(missing_ok=True)
-                except Exception as rollback_exc:
-                    rollback_errors.append({
-                        "operation": "remove_new_manifest",
-                        "path": str(manifest_path),
-                        "error": (
-                            f"{type(rollback_exc).__name__}: {rollback_exc}"
-                        ),
-                    })
-        if rollback_errors:
-            raise TransactionRollbackError(
-                original_exc,
-                rollback_errors,
-            ) from original_exc
+        writes.rollback(original_exc)
         raise
-    return {
+    return _report_committed({
         "status": "applied",
         "manifest_publication": publication(),
         "changed_files": [str(path) for path, _text, _compressed in patches],
@@ -4203,7 +4317,7 @@ def apply_group_transaction(
         "plans": plans,
         "master_hash": master_hash,
         "scale_skipped": scale_skipped,
-    }
+    }, progress_callback, "관계 정보 저장 완료")
 
 
 def inspect_file(path: Path) -> dict:

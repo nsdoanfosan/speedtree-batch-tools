@@ -1,5 +1,8 @@
 import copy
 import gzip
+import hashlib
+import os
+import subprocess
 import json
 import re
 import sys
@@ -2628,8 +2631,9 @@ class GeneratorSyncTests(unittest.TestCase):
             def mutate_original(_candidate):
                 path.write_bytes(external_bytes)
 
-            with self.assertRaisesRegex(sync.SyncError, "사전검사 중 파일이 변경"):
+            with self.assertRaises(sync.SyncConflictError) as caught:
                 sync.apply_pass_repair_transaction(path, verify_callback=mutate_original)
+            self.assertEqual(caught.exception.conflicts[0]["stage"], "preflight")
             self.assertEqual(path.read_bytes(), external_bytes)
             self.assertFalse((Path(temp) / sync.BACKUP_SUBDIR).exists())
 
@@ -2925,6 +2929,182 @@ class GeneratorSyncTests(unittest.TestCase):
                 manifest_before,
             )
 
+    def test_sync_keeps_external_follower_edit_or_deletion_and_restores_only_owned_files(self):
+        for boundary in ("publish", "rollback"):
+            for delete in (False, True):
+                with self.subTest(boundary=boundary, delete=delete), tempfile.TemporaryDirectory() as temp:
+                    folder = Path(temp)
+                    master = folder / "master.spm"
+                    first, second = folder / "a.spm", folder / "b.spm"
+                    write_spm(master, make_master())
+                    manifest = sync.default_manifest()
+                    sync.set_master(manifest, master.name)
+                    sync.find_group(manifest, master.name)["base_categories"] = {
+                        "Leaf": "leaf", "Branch": "branch", "End": "end",
+                    }
+                    mapping = {"Leaf 2": "Leaf", "BranchBig": "Branch",
+                               "BranchSmall": None, "End 2": "End"}
+                    for path in (first, second):
+                        write_spm(path, make_target())
+                        sync.assign_follower(manifest, master.name, path.name, mapping, confirmed=True)
+                    manifest_path = sync.save_manifest(folder, manifest)
+                    before = {p: p.read_bytes() for p in (first, second, manifest_path)}
+                    target = second if boundary == "publish" else first
+                    external = gzip.compress((make_target() + "<!--editor-->").encode(), mtime=0)
+                    when_changed = []
+
+                    def edit():
+                        when_changed.append(hashlib.sha256(target.read_bytes()).hexdigest())
+                        if delete:
+                            target.unlink()
+                        else:
+                            target.write_bytes(external)
+
+                    def progress(step, _pct):
+                        if boundary == "publish" and "검증된 SPM 저장 중" in step and "(2/2)" in step:
+                            edit()
+
+                    def verify(_path):
+                        if boundary == "rollback":
+                            edit()
+                            raise RuntimeError("injected verification failure")
+
+                    with self.assertRaises(sync.SyncConflictError) as caught:
+                        sync.apply_group_transaction(folder, master.name, verify_speedtree=False,
+                                                     progress_callback=progress, verify_callback=verify)
+                    self.assertEqual(caught.exception.as_dict(), {
+                        "reason_token": "sync_external_change", "conflicts": [{
+                            "stage": boundary, "path": str(target), "expected_sha256": when_changed[0],
+                            "observed_sha256": None if delete else hashlib.sha256(external).hexdigest(),
+                        }],
+                    })
+                    self.assertEqual(target.exists(), not delete)
+                    if not delete:
+                        self.assertEqual(target.read_bytes(), external)
+                    sibling = first if target == second else second
+                    self.assertEqual(sibling.read_bytes(), before[sibling])
+                    self.assertEqual(manifest_path.read_bytes(), before[manifest_path])
+                    if not delete:
+                        def completed_progress(_step, pct):
+                            if pct == 100:
+                                raise RuntimeError("UI closed after commit")
+
+                        result = sync.apply_group_transaction(folder, master.name, verify_speedtree=False,
+                                                              progress_callback=completed_progress)
+                        self.assertEqual(result["status"], "applied")
+                        self.assertIn("UI closed after commit", result["progress_warning"])
+                        self.assertIn("<!--editor-->", sync.read_spm_text(target)[0])
+
+    def test_master_promotion_and_pass_repair_keep_post_publish_external_edits(self):
+        for operation in ("promote", "pass"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                path = folder / "master.spm"
+                original = make_master() if operation == "promote" else make_pass_target(
+                    base_pass=2, ref_pass=2, parent_pass=3,
+                )
+                write_spm(path, original)
+                external = gzip.compress((original + "<!--another publisher-->").encode(), mtime=0)
+
+                def external_edit(_path):
+                    path.write_bytes(external)
+                    raise RuntimeError("reader failed after external publication")
+
+                with self.assertRaises(sync.SyncConflictError) as caught:
+                    if operation == "promote":
+                        sync.promote_master(folder, path.name, verify_callback=external_edit)
+                    else:
+                        actual_read = sync.read_spm_text
+
+                        def read_after_commit(candidate):
+                            if candidate == path:
+                                external_edit(path)
+                            return actual_read(candidate)
+
+                        with mock.patch.object(sync, "read_spm_text", side_effect=read_after_commit):
+                            sync.apply_pass_repair_transaction(path)
+                self.assertEqual(path.read_bytes(), external)
+                self.assertEqual(caught.exception.conflicts[0]["stage"], "rollback")
+                self.assertFalse((folder / sync.MANIFEST_NAME).exists())
+
+    def test_previous_failed_rollback_keeps_its_kind_and_all_evidence_after_external_edit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            target = folder / "a.spm"
+            backup = folder / "backup"
+            before = b"original"
+            target.write_bytes(before)
+            backup.write_bytes(before)
+            writes = sync._SyncWrites()
+            writes.publish(target, hashlib.sha256(before).hexdigest(), b"ours", backup)
+            target.write_bytes(b"external")
+            failure = {"operation": "restore_write", "path": str(folder / "b.spm"), "error": "I/O"}
+            original = sync.TransactionRollbackError(OSError("previous write failed"), [failure])
+            with self.assertRaises(sync.TransactionRollbackError) as caught:
+                writes.rollback(original)
+            self.assertEqual(caught.exception.reason_token, "transaction_rollback_failed")
+            self.assertEqual(caught.exception.original_error, "OSError: previous write failed")
+            self.assertEqual(caught.exception.rollback_errors, (failure,))
+            self.assertEqual(caught.exception.conflicts[0]["observed_sha256"],
+                             hashlib.sha256(b"external").hexdigest())
+            self.assertEqual(target.read_bytes(), b"external")
+
+    def test_locked_partial_write_failure_restores_original_before_releasing_handle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "file.spm"
+            source = b"original SPM bytes"
+            path.write_bytes(source)
+            write = sync._write_locked_bytes
+
+            def partial(stream, payload):
+                if payload != source:
+                    stream.seek(0)
+                    stream.write(b"XXX")
+                    raise OSError("injected short write")
+                write(stream, payload)
+
+            with mock.patch.object(sync, "_write_locked_bytes", side_effect=partial):
+                with self.assertRaisesRegex(OSError, "short write"):
+                    sync._publish_file(path, hashlib.sha256(source).hexdigest(), b"after", "publish")
+            self.assertEqual(path.read_bytes(), source)
+
+    @unittest.skipUnless(os.name == "nt", "Windows mandatory sharing modes")
+    def test_process_cannot_write_replace_or_delete_verified_open_windows_handle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            path = folder / "file.spm"
+            path.write_bytes(b"before")
+            incoming = folder / "external.spm"
+            incoming.write_bytes(b"external")
+            source = """
+import os, sys
+from pathlib import Path
+path, incoming = map(Path, sys.argv[1:])
+for operation in [lambda: path.write_bytes(b'other'), lambda: os.replace(incoming, path), path.unlink]:
+    try:
+        operation()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError('writer changed the guarded file')
+"""
+            write = sync._write_locked_bytes
+
+            def competing_writer(stream, payload):
+                subprocess.run([sys.executable, "-B", "-c", source, str(path), str(incoming)],
+                               check=True, timeout=10, capture_output=True)
+                write(stream, payload)
+
+            before = hashlib.sha256(b"before").hexdigest()
+            with mock.patch.object(sync, "_write_locked_bytes", side_effect=competing_writer):
+                sync._publish_file(path, before, b"ours", "publish")
+            self.assertEqual(path.read_bytes(), b"ours")
+            # Read-only users can keep their handle through a valid rollback.
+            with path.open("rb") as reader:
+                sync._publish_file(path, hashlib.sha256(b"ours").hexdigest(), b"before", "rollback")
+                self.assertEqual(reader.read(), b"before")
+            self.assertEqual(path.read_bytes(), b"before")
+
     def test_manifest_save_failure_rolls_back_all_spms(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -3046,23 +3226,14 @@ class GeneratorSyncTests(unittest.TestCase):
             )
             sync.save_manifest(folder, manifest)
             manifest_before = (folder / sync.MANIFEST_NAME).read_bytes()
-            real_copy2 = sync.shutil.copy2
+            publish = sync._publish_file
 
-            def fail_target_restore(source, destination, *args, **kwargs):
-                source = Path(source)
-                destination = Path(destination)
-                if (
-                    source.parent.name.startswith("generator_sync_")
-                    and destination == target
-                ):
+            def fail_target_restore(path, expected, payload, stage):
+                if path == target and stage == "rollback":
                     raise OSError("restore access denied")
-                return real_copy2(source, destination, *args, **kwargs)
+                return publish(path, expected, payload, stage)
 
-            with mock.patch.object(
-                sync.shutil,
-                "copy2",
-                side_effect=fail_target_restore,
-            ):
+            with mock.patch.object(sync, "_publish_file", side_effect=fail_target_restore):
                 with self.assertRaises(sync.TransactionRollbackError) as raised:
                     sync.apply_group_transaction(
                         folder,
