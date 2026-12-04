@@ -2609,6 +2609,7 @@ class App:
                 "changed_files",
                 "backup_dir",
                 "master_hash",
+                "manifest_publication",
                 "cluster_count",
                 "blend",
                 "target_spms",
@@ -3108,6 +3109,7 @@ class App:
                         runtime_units[unit_index + 1:],
                         execution_identities,
                         settings,
+                        manifest_publication=result.get("manifest_publication"),
                     )
                     self._record_connected_identity_rebases(
                         payload["unit_results"],
@@ -3567,6 +3569,7 @@ class App:
                         plan["units"][retry_index + 1:],
                         retry_execution_identities,
                         settings,
+                        manifest_publication=result.get("manifest_publication"),
                     )
                     self._record_connected_identity_rebases(
                         payload["unit_results"],
@@ -3575,8 +3578,11 @@ class App:
                     )
                     # Two units resumed in original order can publish to the
                     # same resource, exactly as in the initial connected run.
+                    peer_ids = plan.get("manifest_peers", {}).get(unit["unit_id"], ())
                     previous_updates = rebase_authorized_dependency_identities(
-                        unit, retried_successes, protected_success_identities, settings
+                        unit, [prior for prior in retried_successes if prior["unit_id"] not in peer_ids],
+                        protected_success_identities, settings,
+                        manifest_publication=result.get("manifest_publication"),
                     )
                     self._record_connected_identity_rebases(
                         payload["unit_results"], protected_success_identities, previous_updates
@@ -3650,8 +3656,16 @@ class App:
                         guarded_identities,
                         settings,
                         capture_unit_ids=(unit["unit_id"],),
+                        manifest_writer=unit,
+                        manifest_peers=plan.get("manifest_peers", {}).get(unit["unit_id"], ()),
+                        manifest_publication=(
+                            attempt["result"].get("manifest_publication") if attempt["ok"] else None
+                        ),
                     )
                     if attempt["ok"]:
+                        for peer in peer_ids:
+                            if peer in protected_success_identities:
+                                protected_success_identities[peer] = post_identities[peer]
                         retried_successes.append(unit)
                         protected_success_identities[unit["unit_id"]] = (
                             copy.deepcopy(post_identities[unit["unit_id"]])

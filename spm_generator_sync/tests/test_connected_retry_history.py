@@ -146,6 +146,15 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
         )
 
     def test_disjoint_spm_is_written_and_same_folder_resumes_in_order(self):
+        self.check_group_retry("first_01.spm")
+
+    def test_successful_sibling_and_failed_group_share_only_the_manifest(self):
+        self.check_group_retry("second_01.spm")
+
+    def test_foreign_manifest_edit_invalidates_resume_and_fresh_connect_uses_live_groups(self):
+        self.check_group_retry("second_01.spm", foreign_edit=True)
+
+    def check_group_retry(self, failure_master, foreign_edit=False):
         from test_spm_generator_sync import make_master, make_target, write_spm
 
         app = self.app
@@ -179,9 +188,14 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
 
         def transaction(folder, master, *args, **kwargs):
             attempted.append(master)
-            if len(attempted) == 1:
+            if master == failure_master and attempted.count(master) == 1:
                 raise PermissionError("fixture holds first transaction")
-            return original_transaction(folder, master, *args, **kwargs)
+            result = original_transaction(folder, master, *args, **kwargs)
+            if foreign_edit and master == failure_master and attempted.count(master) == 2:
+                manifest = GUI.engine.load_manifest(folder)
+                GUI.engine.find_group(manifest, "first_01.spm")["base_categories"]["Leaf"] = "end"
+                GUI.engine.save_manifest(folder, manifest)
+            return result
 
         def report(stage, percent):
             pass
@@ -195,13 +209,23 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
             app.apply_connected_board()
             first = app._start_job.call_args.args[1](report)
             after = [p.read_bytes() for p in targets]
-            self.assertEqual(attempted, ["first_01.spm", "other_01.spm"])
+            manifest_path = targets[0].parent / GUI.engine.MANIFEST_NAME
+            manifest_sha = GUI.hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+            saved_sibling = GUI.engine.find_group(GUI.engine.load_manifest(targets[0].parent), "first_01.spm")
+            first_failed = failure_master == "first_01.spm"
+            self.assertEqual(attempted, ["first_01.spm", "other_01.spm"] if first_failed else
+                             ["first_01.spm", "second_01.spm", "other_01.spm"])
             self.assertEqual(first["status"], "partial")
             self.assertEqual([e["outcome"] for e in first["unit_results"]],
-                             ["failed", "pending", "succeeded"])
-            self.assertEqual(first["unit_results"][1]["result"]["blocked_by_unit_ids"],
-                             [first["unit_results"][0]["unit_id"]])
-            self.assertEqual(after[:2], before[:2])
+                             ["failed", "pending", "succeeded"] if first_failed else
+                             ["succeeded", "failed", "succeeded"])
+            if first_failed:
+                self.assertEqual(first["unit_results"][1]["result"]["blocked_by_unit_ids"],
+                                 [first["unit_results"][0]["unit_id"]])
+                self.assertEqual(after[:2], before[:2])
+            else:
+                self.assertNotEqual(after[0], before[0])
+                self.assertEqual(after[1], before[1])
             self.assertNotEqual(after[2], before[2])
             self.jobs.append({
                 "id": "job-1", "sequence": 1, "terminal_at": 1, "status": "failed",
@@ -211,10 +235,37 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
             report.queue_identity = dict(report.queue_identity, sequence=2, job_id="job-2")
             app.retry_failed_connected_units()
             resumed = app._start_job.call_args.args[1](report)
-        self.assertEqual(attempted[2:], ["first_01.spm", "second_01.spm"])
+            if foreign_edit:
+                self.assertEqual(resumed["status"], "stale")
+                self.assertTrue(any("protected successful unit changed" in reason
+                                    for reason in resumed["retry_invalidated"]))
+                self.jobs.append({
+                    "id": "job-2", "sequence": 2, "terminal_at": 2, "status": "failed",
+                    "last_lease": {"owner_id": "gui-window"},
+                    "result": GUI.shared_queue_result(resumed, 2),
+                })
+                self.assertIsNone(app._latest_connected_retry_report(str(self.board)))
+                report.queue_identity = dict(report.queue_identity, sequence=3, job_id="job-3")
+                app.apply_connected_board()
+                fresh = app._start_job.call_args.args[1](report)
+                self.assertEqual(fresh["status"], "ok")
+                manifest = GUI.engine.load_manifest(targets[0].parent)
+                self.assertEqual(GUI.engine.find_group(manifest, "first_01.spm")["base_categories"]["Leaf"], "end")
+                return
         self.assertEqual(resumed["status"], "ok", resumed.get("retry_invalidated"))
+        if first_failed:
+            self.assertEqual(attempted[2:], ["first_01.spm", "second_01.spm"])
+        else:
+            self.assertEqual(attempted[3:], ["second_01.spm"])
+            self.assertEqual(targets[0].read_bytes(), after[0])
+            self.assertEqual(GUI.engine.find_group(GUI.engine.load_manifest(targets[0].parent), "first_01.spm"),
+                             saved_sibling)
+            proof = resumed["generator_sync"][0]["result"]["manifest_publication"]
+            self.assertEqual(proof["before_sha256"], manifest_sha)
+            self.assertEqual(proof["after_sha256"], GUI.hashlib.sha256(manifest_path.read_bytes()).hexdigest())
         self.assertEqual(resumed["summary"]["generator"]["succeeded"], 3)
         self.assertTrue(all(p.read_bytes() != original for p, original in zip(targets, before)))
         self.assertEqual(targets[2].read_bytes(), after[2])
         saved, _ = GUI.load_exact_report(resumed["report_path"], resumed["report_identity"])
         self.assertEqual(saved["summary"], resumed["summary"])
+        self.assertEqual(saved["generator_sync"], resumed["generator_sync"])

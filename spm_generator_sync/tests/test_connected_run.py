@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 import os
 import sys
@@ -1016,11 +1017,20 @@ class ConnectedRunContractTests(unittest.TestCase):
             identities = scope_dependency_identities(units, {})
             manifest.write_text("after", encoding="utf-8")
 
+            proof = {
+                "master": "master_a.spm", "followers": ["a.spm"],
+                "path": str(manifest), "before_sha256": hashlib.sha256(b"before").hexdigest(),
+                "after_sha256": hashlib.sha256(b"after").hexdigest(),
+            }
+            self.assertEqual(rebase_authorized_dependency_identities(
+                units[0], units[1:], identities, {}, manifest_publication=proof | {"after_sha256": "other"}
+            ), {})
             updates = rebase_authorized_dependency_identities(
                 units[0],
                 units[1:],
                 identities,
                 {},
+                manifest_publication=proof,
             )
 
             update = updates[units[1]["unit_id"]]
@@ -1369,6 +1379,34 @@ class ConnectedRunContractTests(unittest.TestCase):
                 for resource in edge["resources"]
             }
             self.assertIn(str(target.absolute()), resources)
+
+    def test_shared_manifest_exception_requires_unique_file_ownership(self):
+        for case in ("duplicate role", "hard link"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                groups = []
+                for master, follower in (("a.spm", "f.spm"), ("b.spm", "g.spm")):
+                    (folder / master).write_bytes(b"master")
+                    if case == "hard link" and follower == "g.spm":
+                        os.link(folder / "f.spm", folder / follower)
+                    else:
+                        (folder / follower).write_bytes(b"follower")
+                    groups.append({"master": master, "followers": [{"file": follower}]})
+                (folder / "spm_generator_sync.json").write_text(json.dumps({
+                    "groups": groups, "independent": ["f.spm"] if case == "duplicate role" else [],
+                }))
+                units = connected_unit_records([
+                    {"folder": folder, "master": g["master"], "names": [g["followers"][0]["file"]]}
+                    for g in groups
+                ], [])
+                identities = scope_dependency_identities(units, {})
+                results = new_unit_results(units, identities)
+                for entry, outcome in zip(results, ("succeeded", "failed")):
+                    entry["outcome"] = outcome
+                    entry["dependency_identity"] = identities[entry["unit_id"]]
+                plan = validate_failed_retry_plan({"schema_version": 2, "unit_results": results}, units, {})
+                self.assertEqual(plan["units"], [])
+                self.assertIn(units[1]["unit_id"], plan["ineligible_overlaps"])
 
     def test_exact_report_identity_rejects_tampering(self):
         with tempfile.TemporaryDirectory() as temporary:
