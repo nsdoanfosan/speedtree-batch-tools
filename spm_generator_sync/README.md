@@ -117,8 +117,19 @@ Base에서 자식에만 있는 구조는 적용 시 삭제합니다. 자식 구�
      Cluster만 현재 연결 대상에 재적용합니다.
    - 독립·미지정 SPM과 `OFF`·`PARTIAL` Cluster는 연결 실행 범위에서 제외합니다.
      크기 폭증 위험으로 건너뛴 자식은 보고서에 사유를 남깁니다.
-   - 한 그룹 또는 Cluster가 실패하면 다음 단위 실행 전에 멈추며, 실행별 결과는
-     `spm_generator_sync/reports/connected_sync_cluster_refresh_*.json`에 기록합니다.
+   - 한 그룹 또는 Cluster가 실패하면 읽기·쓰기 파일이나 생성물 폴더가 겹치는 후속 단위를
+     보류합니다. 보류한 단위에 의존하는 후속 작업도 기다립니다. 독립 연결은 원래 순서대로
+     처리하며 결과와 선행 단위 ID를 `spm_generator_sync/reports/connected_sync_cluster_refresh_*.json`에 기록합니다.
+     두 Generator 그룹이 관계 JSON만 공유하면 각 마스터와 자식의 소유 관계를 확인합니다.
+     실패한 그룹의 파일이 그대로이거나, 달라진 파일이 그 그룹에 속한 SPM의 외부 편집으로 확인되면
+     같은 FIFO 소유권에서 독립 그룹을 계속 처리합니다. 외부 편집은 실패 단위의
+     `sync_external_change` 기록에 파일 경로, 감지 단계, 예상·관찰 SHA-256으로 남습니다.
+     이 경우 이어서 처리는 보존된 편집본을 읽어 실패 그룹의 패치를 다시 계산합니다.
+     관계 JSON의 마지막 해시 검사 직후 다른 프로그램이 저장한 경우에도 외부 저장본을 보존하고
+     현재 그룹이 쓴 자식 SPM을 복구합니다. 예를 들어 A 처리 중 외부에서 B의 확정 매핑을
+     수정하면 첫 실행에는 A가 실패, B가 보류로 기록되고 독립 그룹 C는 완료됩니다.
+     `실패·미실행 연결 이어서 처리`는 외부 편집본에서 A와 B의 패치를 다시 계산합니다.
+     성공한 C는 재사용하고, 외부 편집이 사용자 메모뿐이면 첫 실행부터 B와 C를 모두 처리합니다.
    - 다른 작업이 진행 중이면 기존 FIFO 대기열에 들어갑니다. 실제 차례가 시작될 때 계보
      manifest와 Cluster registry를 다시 읽으므로, 앞 작업에서 OFF가 된 관계를 오래된
      화면 스냅샷으로 다시 ON 처리하지 않습니다.
@@ -126,13 +137,14 @@ Base에서 자식에만 있는 구조는 적용 시 삭제합니다. 자식 구�
      원자적으로 checkpoint됩니다. `run_id`, queue 소유권, 순서가 고정된 `unit_id`,
      성공/실패/실행 중 상태, SHA-256 dependency identity, 실패 분류와 bounded retry 시도를
      보존합니다. checkpoint가 실패하면 다음 mutation은 시작하지 않습니다.
-   - 새 실행은 앞선 단위가 성공했더라도 단위 실패가 있으면 `failed`로 끝납니다.
-     이전 버전의 `partial` 보고서도 읽을 수 있습니다.
+   - 실패와 성공이 함께 있으면 `partial`, 성공 없이 실패하면 `failed`로 기록합니다.
      receipt에는 Generator/Cluster 성공·실패 수와 정확한 보고서 path/SHA-256/size가 남습니다.
-   - `연결 실패 단위만 재시도`는 현재 보드의 마지막 연결 실행에서 공용 FIFO가
+   - `실패·미실행 연결 이어서 처리`는 현재 보드의 마지막 연결 실행에서 공용 FIFO가
      path/SHA-256/size로 확인한 v2 `failed` 또는 `partial` 보고서를 사용합니다.
+     성공과 미실행만 남은 `incomplete` 보고서도 동일한 검증을 거쳐 이어서 처리합니다.
      자기 차례에 같은 보고서가 최신인지 확인하고 현재 보드를 다시 스캔합니다.
-     재시도 도중 멈추면 아직 손대지 않은 실패 단위의 기록을 보존합니다.
+     실패한 단위와 앞서 보류한 단위를 원래 순서대로 처리합니다. 재개한 그룹끼리 정상적으로
+     공유 파일을 갱신하면 변경된 파일과 해당 작업의 ID를 기록합니다.
      전체 단위 순서, 설정/도구/코드, SPM/blend/registry, Atlas
      target/scope/global receipt, normalization receipt, isolated-source cache 및 생성물 디렉터리
      inventory와 Blender가 실제 로드한 `atlas_leaf_mesh_builder`/
@@ -142,6 +154,8 @@ Base에서 자식에만 있는 구조는 적용 시 삭제합니다. 자식 구�
      검증합니다. 보수적 read/write set과 overlap graph에서 기존 성공 단위와 생성물을 공유하는
      실패 단위는 mutation 전에 failed-only retry 부적격으로 처리하고, 예상 밖 드리프트가
      생겨도 다음 단위를 실행하지 않은 채 새 전체 계획을 요구합니다.
+     별개 Generator 그룹이 공유한 관계 JSON은 저장한 그룹이 기록한 발행 전후 SHA-256으로 검증합니다.
+     다른 그룹의 파일과 이력이 유지되면 남은 그룹만 재개합니다.
    - JSON atomic publish가 구조화된 pre-commit/rollback 성공 증명을 제공한 permission/lock
      오류만 현재 공용 queue lease와 동일 dependency identity 아래에서 0.2초/0.5초 backoff로
      최대 3회 시도합니다. 각 attempt 시작 직전에 전체 identity를 다시 캡처하며 Cluster는 설치된
@@ -168,7 +182,10 @@ Base에서 자식에만 있는 구조는 적용 시 삭제합니다. 자식 구�
   실패하거나 5분을 넘기면 임시 파일만 제거하고 원본은 수정하지 않습니다.
 - 사전검사가 성공한 뒤 첫 저장 전에 `<나무 폴더>\_spm_backups\generator_sync_날짜시간\`에
   선택 자식을 백업합니다.
-- 저장·무결성 검사·SpeedTree 검증 중 하나라도 실패하면 변경 대상 자식을 백업으로 복구합니다.
+- 저장이나 검증이 실패하면 이번 작업이 실제로 저장했고 그 버전이 디스크에 남아 있는 파일만
+  백업본으로 복구합니다. 다른 작업자가 수정하거나 삭제한 자식은 그 상태로 보존합니다.
+- Windows에서 기존 관계 JSON을 갱신할 때는 NTFS 트랜잭션 안에서 현재 내용을 확인하고 교체합니다.
+  저장 위치가 이 기능을 지원하지 않으면 기존 JSON을 보존하고 해당 그룹의 영수증에 저장 오류를 남깁니다.
 
 ### 프로세스 출력과 취소 상태
 

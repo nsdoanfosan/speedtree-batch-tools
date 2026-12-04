@@ -1,7 +1,8 @@
 """Render every texture set used by current SK SPMs, then normalize the SPMs.
 
-The operation is resumable: a complete six-map T_ set is skipped on the next
-run.  No SPM is modified unless every required render succeeds.
+The next run reuses complete, current six-map T_ sets. For graphs with authored
+post-processing, it renders the graph when the saved inputs or outputs cannot
+be verified. SPM normalization follows the successful texture renders.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ if __package__ in (None, ""):
 import sbs_auto
 from export_texture_plan import build_texture_plan_from_report, bucket_refs
 from pcg_canonical_outputs import (
+    MANIFEST_NAME,
     canonical_texture_root,
     record_canonical_output,
 )
@@ -325,12 +327,13 @@ def build_job(row):
         # A procedural graph already wrapped by Cluster_System must be cooked
         # and rendered as that graph.  Parsing its bitmap ancestry and calling
         # Cluster_System.sbsar directly would bypass the authoring nodes again.
-        if cluster_state["wrapped_direct"]:
+        if cluster_state["wrapped_direct"] or cluster_state.get("authored_outputs"):
             source = sbs_auto.inspect_graph_sources(graph_sbs, graph_name)
             job.update(
                 mode="direct", graph=graph_name, sbs=graph_sbs,
                 direct_maps=list(sbs_auto.RENDER_MAPS),
-                normalize_cluster=False,
+                normalize_cluster=not cluster_state["wrapped_direct"],
+                authored_outputs=cluster_state.get("authored_outputs", []),
                 direct_fallback_opacity=_unique_graph_opacity_source(source),
                 rename_graph_to=(
                     texture_base
@@ -447,6 +450,9 @@ def preflight(plan, force=False, record_manifests=False):
                     and not force and not graph_needs_update
                     and not source_needs_repair
                     and not structural_needs_update):
+                if job.get("authored_outputs") and current_authored_render(job) is None:
+                    jobs.append(job)
+                    continue
                 completed_row = dict(row)
                 if record_manifests:
                     files = verify_complete_output_set(
@@ -529,13 +535,49 @@ def _merge_render_output_info(render_results):
     return merged
 
 
-def _record_job_manifest(job, files):
+def _authored_render_inputs(job, cfg=None):
+    return {
+        "package_sha256": sbs_auto._file_content_hash(job["sbs"]),
+        "cluster_sha256": sbs_auto._file_content_hash(sbs_auto.cluster_sbsar(cfg)),
+        "external_inputs": sbs_auto.graph_external_input_fingerprint(job["sbs"], [job["graph"]]),
+        "graph": job["graph"],
+        "normal_opengl": job["normal_opengl"],
+    }
+
+
+def _authored_render_evidence(job, inputs):
+    paths = output_paths(job["out_dir"], job["texture_base"])
+    return {
+        "inputs": inputs,
+        "outputs": {role: sbs_auto._file_content_hash(path) for role, path in paths.items()},
+    }
+
+
+def current_authored_render(job):
+    """Return evidence only for the six files rendered from this authored graph."""
+    try:
+        manifest = json.loads((Path(job["out_dir"]) / MANIFEST_NAME).read_bytes())
+        producer = next(row["producer"] for row in manifest["outputs"]
+                        if row["texture_base"].casefold() == job["texture_base"].casefold())
+        recorded = producer.get("authored_graph_render")
+        if not isinstance(recorded, dict):
+            return None
+        inputs = _authored_render_inputs(job)
+        if inputs == recorded.get("inputs") and _authored_render_evidence(job, inputs) == recorded:
+            return recorded
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        pass
+    return None
+
+
+def _record_job_manifest(job, files, *, authored_graph_render=None):
     """Record production jobs; isolated renderer unit fixtures have no asset."""
     if not job.get("row", {}).get("folder"):
         return None
     return record_canonical_output(
         job["row"],
         files,
+        authored_graph_render=authored_graph_render,
         producer_source=(
             f"{job.get('sbs') or ''}#{job.get('graph') or ''}"
         ),
@@ -595,9 +637,15 @@ def run_job(job, cfg, timeout):
             resolution_update = sbs_auto.set_managed_graph_resolution(
                 job["sbs"], job["graph"], size_log2=desired_size)
             job["size_log2"] = tuple(resolution_update["size_log2"])
+            authored_inputs = _authored_render_inputs(job, cfg) if job.get("authored_outputs") else None
+            cache_root = REPORT_DIR / "_cooked_sbs_cache"
+            if authored_inputs:
+                # Keep an older cooked graph from certifying a new source or Cluster archive.
+                cache_root /= (authored_inputs["package_sha256"][:16]
+                               + authored_inputs["cluster_sha256"][:16])
             rendered = sbs_auto.render_sbs_graph_maps(
                 job["sbs"], job["graph"], texture_base, job["out_dir"],
-                cache_root=REPORT_DIR / "_cooked_sbs_cache",
+                cache_root=cache_root,
                 cfg=cfg, maps=direct_maps,
                 size_log2=job.get("size_log2"),
                 timeout=timeout, return_info=True,
@@ -655,7 +703,8 @@ def run_job(job, cfg, timeout):
             job["out_dir"],
             legacy_maps=_asset_local_legacy_maps(job),
         )
-        manifest = _record_job_manifest(job, files)
+        evidence = _authored_render_evidence(job, authored_inputs) if authored_inputs else None
+        manifest = _record_job_manifest(job, files, authored_graph_render=evidence)
         return {
             "texture_base": texture_base,
             "mode": "direct_sbs_graph",

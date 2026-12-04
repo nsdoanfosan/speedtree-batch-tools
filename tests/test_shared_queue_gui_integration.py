@@ -1,6 +1,8 @@
+import hashlib
 import importlib.machinery
 import importlib.util
 import queue
+import tempfile
 import threading
 import unittest
 from collections import deque
@@ -128,22 +130,20 @@ class SharedQueueGuiIntegrationTests(unittest.TestCase):
         queued = app.pending_batch_jobs[0]
         self.assertEqual(queued["shared_queue_job_id"], "shared-1")
 
-    def test_spm_worker_enqueues_then_waits_before_callback(self):
-        events = []
-
+    def run_spm_worker(self, runtime, callback):
         class Root:
             @staticmethod
             def after(_delay, _callback):
                 return None
 
         app = SPM_GUI.App.__new__(SPM_GUI.App)
-        app.shared_queue_runtime = WaitingRuntime(events)
+        app.shared_queue_runtime = runtime
         app.root = Root()
         app.pending_jobs = deque([{
             "id": 1,
             "label": "SPM apply",
             "queue_label": "SPM apply",
-            "func": lambda _report: events.append(("callback",)) or "ok",
+            "func": callback,
             "on_success": mock.Mock(),
             "shared_queue": True,
         }])
@@ -158,6 +158,14 @@ class SharedQueueGuiIntegrationTests(unittest.TestCase):
 
         app._start_next_job()
         app.worker.join(timeout=2)
+        self.assertFalse(app.worker.is_alive())
+        return app
+
+    def test_spm_worker_enqueues_then_waits_before_callback(self):
+        events = []
+        app = self.run_spm_worker(
+            WaitingRuntime(events), lambda _report: events.append(("callback",)) or "ok"
+        )
 
         self.assertEqual(
             [event[0] for event in events],
@@ -169,6 +177,26 @@ class SharedQueueGuiIntegrationTests(unittest.TestCase):
             if event[0] == "done"
         )
         self.assertEqual(done[:3], ("done", 1, True))
+
+    def test_single_group_spm_conflict_is_recorded_in_its_queue_receipt(self):
+        runtime = FakeRuntime([])
+        lease = mock.Mock(finished=False)
+        runtime.wait_for_turn = mock.Mock(return_value=lease)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp, "child.spm")
+            expected = hashlib.sha256(b"original").hexdigest()
+            path.write_bytes(b"external edit")
+            self.run_spm_worker(
+                runtime, lambda _report: SPM_GUI.engine._assert_spm_unchanged({path: expected})
+            )
+            lease.finish.assert_called_once()
+            receipt = lease.finish.call_args.kwargs["result"]
+            self.assertEqual(receipt["outcome"], "failed")
+            self.assertEqual(receipt["reason_token"], "sync_external_change")
+            conflict, = receipt["conflicts"]
+            self.assertEqual(Path(conflict["path"]), path)
+            self.assertEqual(conflict["expected_sha256"], expected)
+            self.assertEqual(conflict["observed_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
 
     def test_sk_worker_waits_for_global_turn_before_batch(self):
         events = []

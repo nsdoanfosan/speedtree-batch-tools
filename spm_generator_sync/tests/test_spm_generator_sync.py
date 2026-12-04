@@ -1,5 +1,8 @@
 import copy
 import gzip
+import hashlib
+import os
+import subprocess
 import json
 import re
 import sys
@@ -1612,6 +1615,27 @@ class GeneratorSyncTests(unittest.TestCase):
         self.assertIn(child_record, sync.find_group(manifest, second)["followers"])
         self.assertEqual(sync.relation_index(manifest)[first]["role"], "follower")
 
+    def test_explicit_group_reparent_moves_only_confirmed_members_in_one_manifest(self):
+        manifest = sync.set_master({}, "A")
+        sync.set_master(manifest, "B")
+        sync.assign_follower(manifest, "A", "F", {"Old": "A"})
+        sync.assign_follower(manifest, "A", "G", {"Other": None})
+        sync.assign_follower(manifest, "B", "H", {"X": "B"})
+        before = copy.deepcopy(manifest)
+        with self.assertRaises(sync.SyncError):
+            sync.assign_confirmed_followers(manifest, "B", [("A", {}), ("F", {})])
+        self.assertEqual(manifest, before)
+        assignments = [("A", {"Base": "B"}), ("G", {"Other": None}), ("F", {"Old": "B"})]
+        sync.assign_confirmed_followers(manifest, "B", assignments)
+        group = sync.find_group(manifest, "B")
+        self.assertEqual([g["master"] for g in manifest["groups"]], ["B"])
+        self.assertEqual({row["file"]: row["base_map"] for row in group["followers"]},
+                         {"A": {"Base": "B"}, "F": {"Old": "B"}, "G": {"Other": None}, "H": {"X": "B"}})
+        group["followers"][0]["last_sync"] = "preserve"
+        after = copy.deepcopy(manifest)
+        sync.assign_confirmed_followers(manifest, "B", assignments)
+        self.assertEqual(manifest, after)
+
     def test_master_promotion_applies_base_mapping_colors_without_followers(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -1629,6 +1653,15 @@ class GeneratorSyncTests(unittest.TestCase):
             self.assertTrue(result["changed"])
             self.assertTrue(Path(result["backup_dir"]).is_dir())
 
+            mapping = {"Leaf 2": "Leaf"}
+            sync.assign_follower(manifest, master.name, "child.spm", mapping)
+            group["followers"][0]["last_sync"] = "existing"
+            path = sync.save_manifest(folder, manifest)
+            before = (path.read_bytes(), master.read_bytes())
+            again = sync.promote_master(folder, master.name)
+            self.assertIsNone(again["backup_dir"])
+            self.assertEqual((path.read_bytes(), master.read_bytes()), before)
+
             document = sync.SPMDocument.from_path(master, full=True)
             for base in document.base_nodes():
                 category = group["base_categories"][document.generator_name(base)]
@@ -1637,6 +1670,22 @@ class GeneratorSyncTests(unittest.TestCase):
                     base.findtext("Extra/m_bSetBackgroundIconColor"),
                     "true",
                 )
+
+            # Explicit reapplication respects a custom group palette and the
+            # user's unclassified Base, while leaving the relationship file intact.
+            group["base_categories"].update(Leaf="end", Branch=None)
+            sync.save_manifest(folder, manifest)
+            before_manifest = path.read_bytes()
+            branch_xml = ET.tostring(document.resolve_base("Branch"))
+            leaf_xml = ET.tostring(document.resolve_base("Leaf"))
+            result = sync.promote_master(folder, master.name)
+            self.assertTrue(result["changed"])
+            self.assertTrue(Path(result["backup_dir"]).is_dir())
+            document = sync.SPMDocument.from_path(master)
+            self.assertNotEqual(ET.tostring(document.resolve_base("Leaf")), leaf_xml)
+            self.assertEqual(ET.tostring(document.resolve_base("Branch")), branch_xml)
+            self.assertEqual(path.read_bytes(), before_manifest)
+            self.assertIsNone(sync.promote_master(folder, master.name)["backup_dir"])
 
     def test_master_promotion_rolls_back_spm_and_manifest_on_failure(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1936,19 +1985,106 @@ class GeneratorSyncTests(unittest.TestCase):
             ref = root.find("./Generators/Generator[GUID='target-ref']")
             ref.find("Level").text = "4"
             ref.find("./Properties/Property[Name='Settings:Base filter']/Value").text = "End 2"
+            # Keep the local placement chain and everything authored below the
+            # reference. The surplus side branch under the same host is governed.
+            root.find("Generators").extend([
+                ET.fromstring(generator_xml("placement", "Placement", "Frond", 4, [
+                    property_xml("Generation:First", "0.83")
+                ])),
+                ET.fromstring(generator_xml("local-leaf", "Local leaf", "Leaf Mesh", 6)),
+                ET.fromstring(generator_xml("surplus", "Surplus", "Knot", 4)),
+            ])
+            root.find("Links").extend([
+                ET.fromstring(link_xml("lp", "target-knot", "placement", "Host->Placement")),
+                ET.fromstring(link_xml("lr", "target-ref", "local-leaf", "Ref->Local leaf")),
+                ET.fromstring(link_xml("ls", "target-knot", "surplus", "Host->Surplus")),
+            ])
+            ref_link.find("SourceGUID").text = "placement"
+            ref.find("Level").text = "5"
             write_spm(target, ET.tostring(root, encoding="unicode"))
             mapping = {"Leaf 2": "Leaf", "BranchBig": "Branch", "BranchSmall": None, "End 2": "End"}
             manifest = sync.set_master(sync.default_manifest(), master.name)
             sync.assign_follower(manifest, master.name, target.name, mapping)
-            manifest_path = sync.save_manifest(folder, manifest)
+            sync.save_manifest(folder, manifest)
 
-            before = {path: path.read_bytes() for path in (master, target, manifest_path)}
-            with self.assertRaisesRegex(sync.SyncError, "Local reference host.*target-ref"):
-                sync.apply_group_transaction(
-                    folder, master.name, [target.name], verify_speedtree=False,
-                )
-            self.assertEqual({path: path.read_bytes() for path in before}, before)
-            self.assertFalse((folder / "_spm_backups").exists())
+            master_before = master.read_bytes()
+            source_doc = sync.SPMDocument.from_path(master)
+            original = sync.SPMDocument.from_path(target)
+            delta = sync.compare_base_structure(source_doc, original, mapping, include_details=True)
+            self.assertEqual([r["guid"] for r in delta["target_local_details"]], ["target-knot"])
+            self.assertEqual([r["guid"] for r in delta["remove_details"]], ["surplus"])
+            first = sync.apply_group_transaction(folder, master.name, [target.name], verify_speedtree=False)
+            self.assertEqual(first["status"], "applied")
+            saved = sync.SPMDocument.from_path(target)
+            self.assertEqual(master.read_bytes(), master_before)
+            for guid in ("target-knot", "placement", "local-leaf"):
+                self.assertEqual(ET.tostring(saved.by_guid[guid]), ET.tostring(original.by_guid[guid]))
+            for guid in ("target-knot", "placement", "target-ref", "local-leaf"):
+                self.assertEqual(saved.parent[guid], original.parent[guid])
+            self.assertEqual(saved.base_ref_filter(saved.by_guid["target-ref"]), "End 2")
+            self.assertEqual(property_value(saved.by_guid["target-ref"], "Generation:First"), "0.1")
+            self.assertNotIn("surplus", saved.by_guid)
+            self.assertEqual(property_value(saved.by_guid["target-leaf-branch"], "Generation:First"), "0.25")
+            self.assertIn("target-knot", "\n".join(first["plans"][0].summary_lines()))
+            self.assertEqual(sync.compare_base_structure(source_doc, saved, mapping)["remove"], 0)
+            signature = sync.target_sync_signature(source_doc, saved, mapping)
+            saved.by_guid["placement"].find("./Properties/Property/Value").text = "0.77"
+            self.assertEqual(sync.target_sync_signature(source_doc, saved, mapping), signature)
+            after = target.read_bytes()
+            second = sync.apply_group_transaction(folder, master.name, [target.name], verify_speedtree=False)
+            self.assertEqual((second["status"], second["changed_files"]), ("up_to_date", []))
+            self.assertEqual(target.read_bytes(), after)
+
+    def test_shared_surplus_node_cannot_be_removed_from_an_independent_owner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            master, target = folder / "master.spm", folder / "target.spm"
+            write_spm(master, make_master())
+            root = ET.fromstring(make_target())
+            root.find("Links").append(ET.fromstring(
+                link_xml("shared", "target-branch-small", "target-knot", "Independent->Knot")
+            ))
+            write_spm(target, ET.tostring(root, encoding="unicode"))
+            manifest = sync.set_master(sync.default_manifest(), master.name)
+            sync.assign_follower(manifest, master.name, target.name, {
+                "Leaf 2": "Leaf", "BranchBig": "Branch", "BranchSmall": None, "End 2": "End"
+            })
+            path = sync.save_manifest(folder, manifest)
+            before = [p.read_bytes() for p in (master, target, path)]
+            with self.assertRaisesRegex(sync.SyncError, "부모 연결이 여러 개.*target-knot"):
+                sync.apply_group_transaction(folder, master.name, [target.name], verify_speedtree=False)
+            self.assertEqual([p.read_bytes() for p in (master, target, path)], before)
+
+    def test_common_branch_is_governed_even_when_its_only_child_is_a_local_reference(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            master, target = folder / "master.spm", folder / "target.spm"
+            for path, xml, host, base_filter in (
+                (master, make_master(), "branch-child", "End"),
+                (target, make_target(), "target-branch-child", "End 2"),
+            ):
+                root = ET.fromstring(xml)
+                root.find("Generators").extend([
+                    ET.fromstring(generator_xml("owned-ref", "OwnedRef", "BaseRef", 3,
+                        [property_xml("Settings:Base filter", base_filter)])),
+                    ET.fromstring(generator_xml("local-mesh", "Local", "Leaf Mesh", 4,
+                        [property_xml("Leaves:Size", path.stem)])),
+                ])
+                root.find("Links").extend([
+                    ET.fromstring(link_xml("r", host, "owned-ref", "Host->Ref")),
+                    ET.fromstring(link_xml("g", "owned-ref", "local-mesh", "Ref->Mesh")),
+                ])
+                write_spm(path, ET.tostring(root, encoding="unicode"))
+            mapping = {"Leaf 2": "Leaf", "BranchBig": "Branch", "BranchSmall": None, "End 2": "End"}
+            manifest = sync.set_master(sync.default_manifest(), master.name)
+            sync.assign_follower(manifest, master.name, target.name, mapping)
+            sync.save_manifest(folder, manifest)
+            result = sync.apply_group_transaction(folder, master.name, [target.name], verify_speedtree=False)
+            self.assertEqual(result["status"], "applied")
+            saved = sync.SPMDocument.from_path(target)
+            self.assertEqual(property_value(saved.by_guid["target-branch-child"], "Generation:Last"), "0.7")
+            self.assertEqual(property_value(saved.by_guid["local-mesh"], "Leaves:Size"), "target")
+            self.assertEqual(saved.parent["owned-ref"], "target-branch-child")
 
     def test_appended_sibling_keeps_existing_follower_guid_matched_after_reload(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2495,8 +2631,9 @@ class GeneratorSyncTests(unittest.TestCase):
             def mutate_original(_candidate):
                 path.write_bytes(external_bytes)
 
-            with self.assertRaisesRegex(sync.SyncError, "사전검사 중 파일이 변경"):
+            with self.assertRaises(sync.SyncConflictError) as caught:
                 sync.apply_pass_repair_transaction(path, verify_callback=mutate_original)
+            self.assertEqual(caught.exception.conflicts[0]["stage"], "preflight")
             self.assertEqual(path.read_bytes(), external_bytes)
             self.assertFalse((Path(temp) / sync.BACKUP_SUBDIR).exists())
 
@@ -2792,6 +2929,182 @@ class GeneratorSyncTests(unittest.TestCase):
                 manifest_before,
             )
 
+    def test_sync_keeps_external_follower_edit_or_deletion_and_restores_only_owned_files(self):
+        for boundary in ("publish", "rollback"):
+            for delete in (False, True):
+                with self.subTest(boundary=boundary, delete=delete), tempfile.TemporaryDirectory() as temp:
+                    folder = Path(temp)
+                    master = folder / "master.spm"
+                    first, second = folder / "a.spm", folder / "b.spm"
+                    write_spm(master, make_master())
+                    manifest = sync.default_manifest()
+                    sync.set_master(manifest, master.name)
+                    sync.find_group(manifest, master.name)["base_categories"] = {
+                        "Leaf": "leaf", "Branch": "branch", "End": "end",
+                    }
+                    mapping = {"Leaf 2": "Leaf", "BranchBig": "Branch",
+                               "BranchSmall": None, "End 2": "End"}
+                    for path in (first, second):
+                        write_spm(path, make_target())
+                        sync.assign_follower(manifest, master.name, path.name, mapping, confirmed=True)
+                    manifest_path = sync.save_manifest(folder, manifest)
+                    before = {p: p.read_bytes() for p in (first, second, manifest_path)}
+                    target = second if boundary == "publish" else first
+                    external = gzip.compress((make_target() + "<!--editor-->").encode(), mtime=0)
+                    when_changed = []
+
+                    def edit():
+                        when_changed.append(hashlib.sha256(target.read_bytes()).hexdigest())
+                        if delete:
+                            target.unlink()
+                        else:
+                            target.write_bytes(external)
+
+                    def progress(step, _pct):
+                        if boundary == "publish" and "검증된 SPM 저장 중" in step and "(2/2)" in step:
+                            edit()
+
+                    def verify(_path):
+                        if boundary == "rollback":
+                            edit()
+                            raise RuntimeError("injected verification failure")
+
+                    with self.assertRaises(sync.SyncConflictError) as caught:
+                        sync.apply_group_transaction(folder, master.name, verify_speedtree=False,
+                                                     progress_callback=progress, verify_callback=verify)
+                    self.assertEqual(caught.exception.as_dict(), {
+                        "reason_token": "sync_external_change", "conflicts": [{
+                            "stage": boundary, "path": str(target), "expected_sha256": when_changed[0],
+                            "observed_sha256": None if delete else hashlib.sha256(external).hexdigest(),
+                        }],
+                    })
+                    self.assertEqual(target.exists(), not delete)
+                    if not delete:
+                        self.assertEqual(target.read_bytes(), external)
+                    sibling = first if target == second else second
+                    self.assertEqual(sibling.read_bytes(), before[sibling])
+                    self.assertEqual(manifest_path.read_bytes(), before[manifest_path])
+                    if not delete:
+                        def completed_progress(_step, pct):
+                            if pct == 100:
+                                raise RuntimeError("UI closed after commit")
+
+                        result = sync.apply_group_transaction(folder, master.name, verify_speedtree=False,
+                                                              progress_callback=completed_progress)
+                        self.assertEqual(result["status"], "applied")
+                        self.assertIn("UI closed after commit", result["progress_warning"])
+                        self.assertIn("<!--editor-->", sync.read_spm_text(target)[0])
+
+    def test_master_promotion_and_pass_repair_keep_post_publish_external_edits(self):
+        for operation in ("promote", "pass"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                path = folder / "master.spm"
+                original = make_master() if operation == "promote" else make_pass_target(
+                    base_pass=2, ref_pass=2, parent_pass=3,
+                )
+                write_spm(path, original)
+                external = gzip.compress((original + "<!--another publisher-->").encode(), mtime=0)
+
+                def external_edit(_path):
+                    path.write_bytes(external)
+                    raise RuntimeError("reader failed after external publication")
+
+                with self.assertRaises(sync.SyncConflictError) as caught:
+                    if operation == "promote":
+                        sync.promote_master(folder, path.name, verify_callback=external_edit)
+                    else:
+                        actual_read = sync.read_spm_text
+
+                        def read_after_commit(candidate):
+                            if candidate == path:
+                                external_edit(path)
+                            return actual_read(candidate)
+
+                        with mock.patch.object(sync, "read_spm_text", side_effect=read_after_commit):
+                            sync.apply_pass_repair_transaction(path)
+                self.assertEqual(path.read_bytes(), external)
+                self.assertEqual(caught.exception.conflicts[0]["stage"], "rollback")
+                self.assertFalse((folder / sync.MANIFEST_NAME).exists())
+
+    def test_previous_failed_rollback_keeps_its_kind_and_all_evidence_after_external_edit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            target = folder / "a.spm"
+            backup = folder / "backup"
+            before = b"original"
+            target.write_bytes(before)
+            backup.write_bytes(before)
+            writes = sync._SyncWrites()
+            writes.publish(target, hashlib.sha256(before).hexdigest(), b"ours", backup)
+            target.write_bytes(b"external")
+            failure = {"operation": "restore_write", "path": str(folder / "b.spm"), "error": "I/O"}
+            original = sync.TransactionRollbackError(OSError("previous write failed"), [failure])
+            with self.assertRaises(sync.TransactionRollbackError) as caught:
+                writes.rollback(original)
+            self.assertEqual(caught.exception.reason_token, "transaction_rollback_failed")
+            self.assertEqual(caught.exception.original_error, "OSError: previous write failed")
+            self.assertEqual(caught.exception.rollback_errors, (failure,))
+            self.assertEqual(caught.exception.conflicts[0]["observed_sha256"],
+                             hashlib.sha256(b"external").hexdigest())
+            self.assertEqual(target.read_bytes(), b"external")
+
+    def test_locked_partial_write_failure_restores_original_before_releasing_handle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "file.spm"
+            source = b"original SPM bytes"
+            path.write_bytes(source)
+            write = sync._write_locked_bytes
+
+            def partial(stream, payload):
+                if payload != source:
+                    stream.seek(0)
+                    stream.write(b"XXX")
+                    raise OSError("injected short write")
+                write(stream, payload)
+
+            with mock.patch.object(sync, "_write_locked_bytes", side_effect=partial):
+                with self.assertRaisesRegex(OSError, "short write"):
+                    sync._publish_file(path, hashlib.sha256(source).hexdigest(), b"after", "publish")
+            self.assertEqual(path.read_bytes(), source)
+
+    @unittest.skipUnless(os.name == "nt", "Windows mandatory sharing modes")
+    def test_process_cannot_write_replace_or_delete_verified_open_windows_handle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            path = folder / "file.spm"
+            path.write_bytes(b"before")
+            incoming = folder / "external.spm"
+            incoming.write_bytes(b"external")
+            source = """
+import os, sys
+from pathlib import Path
+path, incoming = map(Path, sys.argv[1:])
+for operation in [lambda: path.write_bytes(b'other'), lambda: os.replace(incoming, path), path.unlink]:
+    try:
+        operation()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError('writer changed the guarded file')
+"""
+            write = sync._write_locked_bytes
+
+            def competing_writer(stream, payload):
+                subprocess.run([sys.executable, "-B", "-c", source, str(path), str(incoming)],
+                               check=True, timeout=10, capture_output=True)
+                write(stream, payload)
+
+            before = hashlib.sha256(b"before").hexdigest()
+            with mock.patch.object(sync, "_write_locked_bytes", side_effect=competing_writer):
+                sync._publish_file(path, before, b"ours", "publish")
+            self.assertEqual(path.read_bytes(), b"ours")
+            # Read-only users can keep their handle through a valid rollback.
+            with path.open("rb") as reader:
+                sync._publish_file(path, hashlib.sha256(b"ours").hexdigest(), b"before", "rollback")
+                self.assertEqual(reader.read(), b"before")
+            self.assertEqual(path.read_bytes(), b"before")
+
     def test_manifest_save_failure_rolls_back_all_spms(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -2913,23 +3226,14 @@ class GeneratorSyncTests(unittest.TestCase):
             )
             sync.save_manifest(folder, manifest)
             manifest_before = (folder / sync.MANIFEST_NAME).read_bytes()
-            real_copy2 = sync.shutil.copy2
+            publish = sync._publish_file
 
-            def fail_target_restore(source, destination, *args, **kwargs):
-                source = Path(source)
-                destination = Path(destination)
-                if (
-                    source.parent.name.startswith("generator_sync_")
-                    and destination == target
-                ):
+            def fail_target_restore(path, expected, payload, stage):
+                if path == target and stage == "rollback":
                     raise OSError("restore access denied")
-                return real_copy2(source, destination, *args, **kwargs)
+                return publish(path, expected, payload, stage)
 
-            with mock.patch.object(
-                sync.shutil,
-                "copy2",
-                side_effect=fail_target_restore,
-            ):
+            with mock.patch.object(sync, "_publish_file", side_effect=fail_target_restore):
                 with self.assertRaises(sync.TransactionRollbackError) as raised:
                     sync.apply_group_transaction(
                         folder,

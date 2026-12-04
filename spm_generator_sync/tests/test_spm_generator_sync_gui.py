@@ -178,33 +178,59 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
                     self.assertEqual(dialog.call_count, 2)
                     app._start_job.assert_not_called()
 
-    def test_queued_group_changes_stop_before_master_promotion(self):
+    def test_queued_group_changes_reuse_current_master_without_losing_history(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             source, destination = "SK_source.spm", "SK_destination.spm"
             app = GUI.App.__new__(GUI.App)
             app.root = mock.Mock()
             app._start_job = mock.Mock()
-            with mock.patch.object(GUI.engine.SPMDocument, "from_path"), mock.patch.object(
-                GUI.engine, "source_base_categories", return_value={}
-            ), mock.patch.object(
-                GUI.engine, "suggest_base_map", return_value={}
-            ), mock.patch.object(GUI, "BaseMapDialog", return_value=mock.Mock(result={})):
+            for name in (source, destination):
+                (folder / name).write_text(
+                    '<SpeedTree><Generators><Generator Type="Base"><Name>Leaf</Name>'
+                    f'<GUID>{name}-leaf</GUID></Generator></Generators><Links></Links></SpeedTree>'
+                )
+            mapping = {"Leaf": "Leaf"}
+            with mock.patch.object(GUI, "BaseMapDialog", return_value=mock.Mock(result=mapping)):
                 app.connect_followers_to_master(
                     [{"folder": folder, "file": source}], destination, promote_master=True
                 )
-            for owner, message in ((source, "자식이 1개"), (destination, "이미 마스터")):
-                with self.subTest(owner=owner):
-                    manifest = GUI.engine.set_master(GUI.engine.default_manifest(), owner)
-                    GUI.engine.assign_follower(manifest, owner, "SK_child.spm", {})
-                    GUI.engine.save_manifest(folder, manifest)
-                    before = (folder / GUI.engine.MANIFEST_NAME).read_bytes()
-                    with mock.patch.object(GUI.engine, "promote_master") as promote:
-                        work = app._start_job.call_args.args[1]
-                        with self.assertRaisesRegex(GUI.engine.SyncError, message):
-                            work(mock.Mock())
-                        promote.assert_not_called()
-                    self.assertEqual((folder / GUI.engine.MANIFEST_NAME).read_bytes(), before)
+            work = app._start_job.call_args.args[1]
+            manifest = GUI.engine.set_master(GUI.engine.default_manifest(), source)
+            GUI.engine.assign_follower(manifest, source, "SK_child.spm", {})
+            path = GUI.engine.save_manifest(folder, manifest)
+            before = path.read_bytes()
+            with self.assertRaisesRegex(GUI.engine.SyncError, "자식이 1개"):
+                work(mock.Mock())
+            self.assertEqual(path.read_bytes(), before)
+
+            manifest = GUI.engine.set_master(GUI.engine.default_manifest(), destination)
+            group = GUI.engine.find_group(manifest, destination)
+            group["base_categories"] = {"Leaf": "end"}
+            GUI.engine.assign_follower(manifest, destination, "SK_child.spm", {"X": "Y"})
+            child = group["followers"][0]
+            child.update(last_sync="saved-before", last_master_hash="master", last_target_hash="child")
+            GUI.engine.save_manifest(folder, manifest)
+            with mock.patch.object(GUI.engine, "promote_master") as promote:
+                self.assertEqual(work(mock.Mock())["status"], "completed")
+                promote.assert_not_called()
+            saved = GUI.engine.find_group(GUI.engine.load_manifest(folder), destination)
+            self.assertEqual(saved["base_categories"], {"Leaf": "end"})
+            self.assertIn(child, saved["followers"])
+            self.assertEqual(next(r["base_map"] for r in saved["followers"] if r["file"] == source), mapping)
+            # An identical request after a successful sync preserves its new receipts.
+            manifest = GUI.engine.load_manifest(folder)
+            row = next(r for r in manifest["groups"][0]["followers"] if r["file"] == source)
+            row["last_sync"] = "saved-after"
+            GUI.engine.save_manifest(folder, manifest)
+            before = path.read_bytes()
+            self.assertEqual(work(mock.Mock())["status"], "completed")
+            self.assertEqual(path.read_bytes(), before)
+            file = folder / source
+            file.write_text(file.read_text().replace(f"{source}-leaf", "replacement-guid"))
+            with self.assertRaisesRegex(GUI.engine.SyncError, "Base 이름 또는 GUID"):
+                work(mock.Mock())
+            self.assertEqual(path.read_bytes(), before)
 
     def test_fast_status_stays_nonblocking_without_running_analysis(self):
         app = GUI.App.__new__(GUI.App)
@@ -349,10 +375,13 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
         )
 
         result = {"color_updates": 7}
-        with mock.patch.object(GUI.engine, "promote_master", return_value=result) as promote:
+        snapshot = GUI.engine.default_manifest()
+        with mock.patch.object(GUI.engine, "load_manifest", return_value=snapshot), mock.patch.object(
+            GUI.engine, "promote_master", return_value=result
+        ) as promote:
             app.set_selected_master()
 
-        promote.assert_called_once_with(folder, "SK_tree_oak_01.spm")
+        promote.assert_called_once_with(folder, "SK_tree_oak_01.spm", expected_manifest=snapshot)
         app.refresh.assert_called_once_with(
             reveal=(folder, "SK_tree_oak_01.spm")
         )
@@ -1068,7 +1097,8 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
             if entry["stage"] == "cluster_refresh"
         )
         self.assertEqual(cluster_unit["outcome"], "pending")
-        self.assertNotIn("result", cluster_unit)
+        self.assertEqual(cluster_unit["result"]["blocked_by_unit_ids"],
+                         [captured["unit_results"][0]["unit_id"]])
         app.refresh.assert_called_once()
         self.assertIn(
             "실패 1",
@@ -1134,6 +1164,7 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
                     expected_identity["digest"],
                     current["digest"],
                 ))
+                before_sha = GUI.hashlib.sha256(manifest.read_bytes()).hexdigest()
                 if len(execution_digests) == 1:
                     manifest.write_text("after first group", encoding="utf-8")
                 return {
@@ -1142,6 +1173,11 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
                         "status": "up_to_date",
                         "changed_files": [],
                         "master_hash": "a" * 64,
+                        "manifest_publication": {
+                            "path": str(manifest), "master": unit["selector"]["master"],
+                            "followers": unit["selector"]["followers"], "before_sha256": before_sha,
+                            "after_sha256": GUI.hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                        },
                         "scale_skipped": [],
                     },
                     "attempts": [],

@@ -37,10 +37,15 @@ from connected_run import (
     CONNECTED_REPORT_SCHEMA_VERSION,
     RetryPlanInvalid,
     apply_final_identities,
+    blocking_predecessors,
+    can_resume_report,
     connected_settings,
     connected_unit_records,
     dependency_identity,
     execute_with_bounded_publish_retry,
+    external_manifest_continuation,
+    generator_manifest_snapshot,
+    independent_successors_after_failure,
     legacy_or_current_summary,
     load_exact_report,
     new_unit_results,
@@ -87,7 +92,7 @@ engine = _load_sibling_engine()
 CONFIG_PATH = TOOL_DIR / "spm_generator_sync_config.json"
 CACHE_PATH = TOOL_DIR / "spm_generator_sync_cache.json"
 REPORT_DIR = TOOL_DIR / "reports"
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 PROCESS_OUTPUT_BUFFER_LINES = 4096
 PROCESS_OUTPUT_LINE_CHARS = 4096
 DEFAULT_TREE_ROOT = Path(r"D:\OneDrive\Forestportfolio\02_nature\Tree")
@@ -636,7 +641,7 @@ class App:
         self.apply_connected_button.pack(side="left", padx=(5, 0))
         self.retry_connected_button = ttk.Button(
             actions,
-            text="연결 실패 단위만 재시도",
+            text="실패·미실행 연결 이어서 처리",
             command=self.retry_failed_connected_units,
         )
         self.retry_connected_button.pack(side="left", padx=(5, 0))
@@ -1673,10 +1678,11 @@ class App:
             return
         missing = item.get("missing_details") or []
         remove = item.get("remove_details") or []
+        local = item.get("target_local_details") or []
         analysis_note = item.get("analysis_note")
         if analysis_note:
             self.delta_box.insert("end", analysis_note + "\n", "muted")
-        if not missing and not remove:
+        if not missing and not remove and not local:
             if not analysis_note:
                 self.delta_box.insert("end", "구조 차이 없음 — 마스터와 자식의 관리 대상 구조가 같습니다.", "muted")
             self.delta_box.configure(state="disabled")
@@ -1710,6 +1716,8 @@ class App:
                 remove,
                 "remove",
             )
+        if local:
+            insert_group("현재 SPM의 BaseRef 배치 경로 보존", local, "muted")
         self.delta_box.configure(state="disabled")
 
     def on_double_click(self, _event=None):
@@ -1851,10 +1859,17 @@ class App:
         folder = item["folder"]
         if item.get("role") == "master":
             return
+        original_relation = engine.assignment_relation(engine.load_manifest(folder), item["file"])
 
         def apply(report):
             report("마스터 관계 적용 중...", 35)
-            return engine.promote_master(folder, item["file"])
+            current = engine.load_manifest(folder)
+            relation = engine.assignment_relation(current, item["file"])
+            if relation == ("master", item["file"]):
+                return {"color_updates": 0}
+            if relation != original_relation:
+                raise engine.SyncError(f"대기 중 마스터로 지정할 파일의 계보가 변경되었습니다: {item['file']}")
+            return engine.promote_master(folder, item["file"], expected_manifest=current)
 
         def done(result):
             self.refresh_folders(
@@ -1912,10 +1927,19 @@ class App:
         follower_names = {item["file"] for item in items if item["file"] != master}
         try:
             engine.validate_follower_selection(manifest, follower_names)
+            original_relations = {
+                name: engine.assignment_relation(manifest, name) for name in follower_names | {master}
+            }
         except engine.SyncError as exc:
             messagebox.showinfo("자식 연결", str(exc), parent=self.root)
             return
         source_doc = engine.SPMDocument.from_path(folder / master, full=False)
+
+        def base_identities(document):
+            return sorted((document.generator_name(base), document.generator_guid(base))
+                          for base in document.base_nodes())
+
+        confirmed_bases = {master: base_identities(source_doc)}
         try:
             group = engine.find_group(manifest, master)
         except Exception:
@@ -1929,6 +1953,7 @@ class App:
             if item["file"] == master:
                 continue
             target_doc = engine.SPMDocument.from_path(folder / item["file"], full=False)
+            confirmed_bases[item["file"]] = base_identities(target_doc)
             suggestion = engine.suggest_base_map(source_doc, target_doc, categories)
             dialog = BaseMapDialog(
                 self.root, folder / master, folder / item["file"], suggestion
@@ -1943,27 +1968,24 @@ class App:
 
         def apply(report):
             report("자식 관계 manifest 다시 확인 중...", 15)
-            if promote_master:
-                # Check queued role changes before promotion writes the target SPM.
-                current = engine.load_manifest(folder)
-                engine.validate_follower_selection(current, follower_names)
-                if any(group.get("master") == master for group in current["groups"]):
-                    raise engine.SyncError(
-                        f"대기 중 {master}가 이미 마스터로 지정되었습니다. "
-                        "폴더를 다시 검사한 뒤 현재 마스터에 연결하세요."
-                    )
-                engine.promote_master(folder, master)
-            live_manifest = engine.load_manifest(folder)
-            live_group = engine.find_group(live_manifest, master)
-            live_group["base_categories"] = categories
+            current, fingerprint = engine.load_manifest_snapshot(folder)
+            engine.validate_follower_selection(current, follower_names)
+            destination = engine.assignment_relation(current, master)
+            existing_master = destination == ("master", master)
+            if not existing_master and (not promote_master or destination != original_relations[master]):
+                raise engine.SyncError(f"대기 중 대상의 계보가 변경되었습니다: {master}")
             for name, mapping in assignments:
-                engine.assign_follower(
-                    live_manifest,
-                    master,
-                    name,
-                    mapping,
-                )
-            engine.save_manifest(folder, live_manifest)
+                relation = engine.assignment_relation(current, name)
+                if relation not in (original_relations[name], ("follower", master, mapping, True)):
+                    raise engine.SyncError(f"대기 중 자식의 계보 또는 매핑이 변경되었습니다: {name}")
+            for name, identities in confirmed_bases.items():
+                document = engine.SPMDocument.from_path(folder / name, full=False)
+                if base_identities(document) != identities:
+                    raise engine.SyncError(f"대기 중 확인한 Base 이름 또는 GUID가 변경되었습니다: {name}")
+            if existing_master:
+                engine.save_follower_assignments(folder, current, fingerprint, master, assignments)
+            else:
+                engine.promote_master(folder, master, assignments=assignments, expected_manifest=current)
             return {
                 "status": "completed",
                 "followers": len(assignments),
@@ -1996,9 +2018,9 @@ class App:
                     f"독립 관계 적용 {index}/{total}",
                     int(90 * index / max(1, total)),
                 )
-                manifest = engine.load_manifest(folder)
+                manifest, fingerprint = engine.load_manifest_snapshot(folder)
                 engine.set_independent(manifest, names)
-                engine.save_manifest(folder, manifest)
+                engine.save_manifest(folder, manifest, expected_fingerprint=fingerprint)
             return {"status": "completed", "folders": total}
 
         self._start_job(
@@ -2390,7 +2412,7 @@ class App:
 
         def apply(report):
             report("Base 매핑 manifest 다시 확인 중...", 25)
-            manifest = engine.load_manifest(item["folder"])
+            manifest, fingerprint = engine.load_manifest_snapshot(item["folder"])
             group = engine.find_group(manifest, item["master"])
             follower = next(
                 row
@@ -2401,7 +2423,7 @@ class App:
             follower["base_map_confirmed"] = True
             follower["last_master_hash"] = None
             follower["last_target_hash"] = None
-            engine.save_manifest(item["folder"], manifest)
+            engine.save_manifest(item["folder"], manifest, expected_fingerprint=fingerprint)
             return {"status": "completed"}
 
         self._start_job(
@@ -2426,13 +2448,13 @@ class App:
 
         def apply(report):
             report("Base 분류 manifest 다시 확인 중...", 25)
-            manifest = engine.load_manifest(item["folder"])
+            manifest, fingerprint = engine.load_manifest_snapshot(item["folder"])
             group = engine.find_group(manifest, item["file"])
             group["base_categories"] = categories
             for follower in group.get("followers", []):
                 follower["last_master_hash"] = None
                 follower["last_target_hash"] = None
-            engine.save_manifest(item["folder"], manifest)
+            engine.save_manifest(item["folder"], manifest, expected_fingerprint=fingerprint)
             return {"status": "completed"}
 
         self._start_job(
@@ -2590,6 +2612,7 @@ class App:
                 "changed_files",
                 "backup_dir",
                 "master_hash",
+                "manifest_publication",
                 "cluster_count",
                 "blend",
                 "target_spms",
@@ -2656,11 +2679,14 @@ class App:
             elif cancel_event.wait(float(delay)):
                 raise engine.SyncCancelled("cancelled_at_safe_boundary")
 
+        pre_attempt_manifest = None
         if unit["stage"] == "generator_sync":
             group = runtime_unit
 
             def action():
+                nonlocal pre_attempt_manifest
                 raise_if_cancelled()
+                expected_manifest, pre_attempt_manifest = generator_manifest_snapshot(unit, expected_identity)
                 return engine.apply_group_transaction(
                     group["folder"],
                     group["master"],
@@ -2672,6 +2698,7 @@ class App:
                     progress_callback=progress_callback,
                     process_output_callback=process_output,
                     cancel_requested=cancel_requested,
+                    expected_manifest_fingerprint=expected_manifest,
                 )
         else:
             row = runtime_unit
@@ -2684,7 +2711,7 @@ class App:
                     progress_callback,
                 )
 
-        return execute_with_bounded_publish_retry(
+        attempt = execute_with_bounded_publish_retry(
             action,
             capture_identity=lambda: dependency_identity(
                 unit,
@@ -2697,6 +2724,9 @@ class App:
             on_attempt_event=on_attempt_event,
             expected_identity=expected_identity,
         )
+        if attempt.get("conflicts"):
+            attempt["pre_attempt_manifest"] = pre_attempt_manifest
+        return attempt
 
     @staticmethod
     def _record_connected_identity_rebases(
@@ -2722,6 +2752,59 @@ class App:
             entry.setdefault("authorized_dependency_rebases", []).append(
                 receipt
             )
+
+    @staticmethod
+    def _failed_unit_continuation(unit, successors, identities, settings, attempt, report, guards, failure,
+                                  unit_results):
+        if attempt.get("conflicts"):
+            failure.update(reason_token=attempt["reason_token"], conflicts=copy.deepcopy(attempt["conflicts"]))
+        owner = getattr(report, "ownership_is_current", None)
+        decision = external_manifest_continuation(unit, successors, identities, settings, attempt, owner)
+        pending_predecessors = {}
+        retained = []
+        if decision is None:
+            peers, protected = independent_successors_after_failure(unit, successors, identities, settings, attempt, owner)
+        else:
+            peers = list(decision["updates"])
+            protected = decision["protected"]
+            pending_predecessors = decision["pending_predecessors"]
+            retained = [member for member in [unit, *successors] if member["unit_id"] in decision["withheld"]]
+            failure["external_manifest_rebases"] = {}
+            for entry in unit_results:
+                uid = entry["unit_id"]
+                if uid in decision["withheld"]:
+                    entry["manifest_replan_required"] = {"conflict_unit_id": unit["unit_id"],
+                                                         "conflicts": copy.deepcopy(attempt["conflicts"])}
+                    if uid in decision["confirmed_replans"]:
+                        entry["manifest_replan_required"]["confirmed_group_sha256"] = decision["confirmed_replans"][uid]
+                if uid in decision["updates"]:
+                    update = decision["updates"][uid]
+                    identities[uid] = update["identity"]
+                    failure["external_manifest_rebases"][uid] = {k: v for k, v in update.items() if k != "identity"}
+        if peers:
+            field = "preserved_dependency_digest" if attempt.get("conflicts") else "unchanged_dependency_digest"
+            failure[field] = protected["digest"]
+            failure["independent_successor_ids"] = peers
+        if peers or retained:
+            guards[unit["unit_id"]] = {"peers": set(peers), "identity": protected,
+                                       "pending_predecessors": pending_predecessors, "retained": retained}
+
+    @staticmethod
+    def _guarded_failures_for(unit, guards):
+        return {uid: entry["identity"] for uid, entry in guards.items() if unit["unit_id"] in entry["peers"]}
+
+    @staticmethod
+    def _blocking_unresolved_units(unit, unavailable, guards, protected=()):
+        # A peer whose mapping changed never ran. Its shared JSON alone cannot
+        # block a separate group checked against that exact external document.
+        released = set()
+        retained = list(protected)
+        for uid, guard in guards.items():
+            retained.extend(guard["retained"])
+            if unit["unit_id"] in guard["peers"]:
+                released.add(uid)
+                released.update(guard["pending_predecessors"].get(unit["unit_id"], ()))
+        return blocking_predecessors(unit, unavailable, released_manifest_only=released, retained=retained)
 
     def _finish_connected_payload(
         self,
@@ -2758,6 +2841,7 @@ class App:
         generator = summary["generator"]
         cluster = summary["cluster"]
         failure_count = int(summary.get("failures") or 0)
+        pending_count = sum(int(stage.get("pending") or 0) for stage in (generator, cluster))
         status = str(result.get("status") or "failed").casefold()
         status_label = {
             "ok": "완료",
@@ -2767,7 +2851,7 @@ class App:
             "stale": "재계획 필요",
             "incomplete": "중단됨",
         }.get(status, status)
-        prefix = "연결 실패 단위 재시도" if retry else "연결 전체 처리"
+        prefix = "미완료 연결 이어서 처리" if retry else "연결 전체 처리"
         self.status_var.set(
             f"{prefix} {status_label} · Generator "
             f"{generator['succeeded']}/{generator['total']} · "
@@ -2781,13 +2865,13 @@ class App:
             f"상태: {status_label}\n"
             f"Generator Sync 성공: {generator['succeeded']}/{generator['total']} 그룹\n"
             f"Cluster 갱신 성공: {cluster['succeeded']}/{cluster['total']} 관계\n"
-            f"실패: {failure_count}개\n\n"
+            f"실패: {failure_count}개 · 미실행: {pending_count}개\n\n"
             f"보고서: {report_path}"
         )
         if result.get("retry_invalidated"):
             detail += (
-                "\n\n현재 보드/콘텐츠가 원본 보고서와 달라 재시도하지 "
-                "않았습니다. 연결 전체 처리에서 새 계획을 만드세요.\n"
+                "\n\n남은 연결은 현재 보드에서 새 계획이 필요합니다. "
+                "위의 성공 수는 저장된 단위 결과입니다.\n"
                 + "\n".join(result["retry_invalidated"][:8])
             )
         failure_lines = []
@@ -2829,7 +2913,7 @@ class App:
             return
 
         verify = bool(self.verify_var.get())
-        if groups and verify:
+        if groups and verify and not cluster_rows and not queue_busy:
             if not Path(self.config.get("speedtree_exe", "")).is_file():
                 messagebox.showerror(
                     "SpeedTree 경로",
@@ -2855,7 +2939,7 @@ class App:
             f"사전 제외: {len(skipped)}개\n\n"
             "순서: 마스터→자식 데이터 동기화 후 ON Cluster 결과를 재적용합니다.\n"
             "독립·미지정·OFF·PARTIAL 관계는 변경하지 않습니다. "
-            "한 단위가 실패하면 보고서를 저장하고 다음 연결을 시작하기 전에 멈춥니다."
+            "단위가 실패하면 파일을 공유하는 후속 연결을 보류하고 다른 연결을 계속합니다."
         )
         if verify and groups:
             message += "\nGenerator Sync 대상은 SpeedTree 10.1 사전검사를 수행합니다."
@@ -2968,7 +3052,28 @@ class App:
 
             cancelled_exc = None
             forced_status = None
+            unavailable = []
+            failed_guards = {}
+            plan_order = [row["unit_id"] for row in runtime_units]
             for unit_index, unit in enumerate(runtime_units):
+                guard = self._guarded_failures_for(unit, failed_guards)
+                blockers = self._blocking_unresolved_units(unit, unavailable, failed_guards)
+                if blockers:
+                    update_unit_result(
+                        payload["unit_results"], unit["unit_id"],
+                        outcome="pending", result={"blocked_by_unit_ids": blockers},
+                    )
+                    unavailable.append(unit)
+                    continue
+                if guard:
+                    try:
+                        validate_preserved_unit_identities(
+                            runtime_units, plan_order, guard, settings, protected_outcome="failed"
+                        )
+                    except RetryPlanInvalid as exc:
+                        payload["retry_invalidated"] = list(exc.reasons)
+                        forced_status = "stale"
+                        break
                 runtime_unit = runtime_by_id[unit["unit_id"]]
                 if unit["stage"] == "generator_sync":
                     label = (
@@ -3079,6 +3184,7 @@ class App:
                         runtime_units[unit_index + 1:],
                         execution_identities,
                         settings,
+                        manifest_publication=result.get("manifest_publication"),
                     )
                     self._record_connected_identity_rebases(
                         payload["unit_results"],
@@ -3120,6 +3226,10 @@ class App:
                                 ) or ()
                             ),
                         })
+                    self._failed_unit_continuation(
+                        unit, runtime_units[unit_index + 1:], execution_identities, settings,
+                        attempt, report, failed_guards, failure, payload["unit_results"],
+                    )
                     payload["failures"].append(failure)
                     update_unit_result(
                         payload["unit_results"],
@@ -3127,11 +3237,23 @@ class App:
                         outcome="failed",
                         failure=failure,
                     )
-                    # Connected units consume state produced by their
-                    # predecessors.  Continuing after a failed handoff turns
-                    # one pipeline defect into a misleading fan-out of
-                    # failures, so stop before the next unit can mutate data.
-                    forced_status = "failed"
+                    unavailable.append(unit)
+                    if attempt.get("ownership_lost"):
+                        forced_status = "stale" if attempt.get("publication_uncertain") else "failed"
+                if guard and not forced_status:
+                    try:
+                        guarded = validate_preserved_unit_identities(
+                            runtime_units, plan_order, guard, settings, protected_outcome="failed",
+                            manifest_writer=unit, manifest_peers=guard,
+                            manifest_publication=(
+                                attempt["result"].get("manifest_publication") if attempt["ok"] else None
+                            ),
+                        )
+                        for uid in guard:
+                            failed_guards[uid]["identity"] = guarded[uid]
+                    except RetryPlanInvalid as exc:
+                        payload["retry_invalidated"] = list(exc.reasons)
+                        forced_status = "stale"
                 payload["summary"] = summarize_unit_results(
                     payload["unit_results"]
                 )
@@ -3237,18 +3359,14 @@ class App:
                     continue
                 # A newer completed, interrupted or stale run retires the
                 # older failures, even when an idempotent retry changed no files.
-                if payload.get("status") not in {"partial", "failed"}:
+                if not can_resume_report(payload):
                     return None
                 anchor = validate_queue_anchored_report(
                     job,
                     payload,
                     exact_identity,
                 )
-                if (
-                    int(payload.get("schema_version") or 0)
-                    >= CONNECTED_REPORT_SCHEMA_VERSION
-                    and selected_failed_units(payload)
-                ):
+                if int(payload.get("schema_version") or 0) >= CONNECTED_REPORT_SCHEMA_VERSION:
                     return payload, anchor
             except (OSError, RetryPlanInvalid):
                 return None
@@ -3268,7 +3386,7 @@ class App:
             )
             return
         source_payload, source_anchor = latest
-        failed_units = selected_failed_units(source_payload)
+        failed_units = selected_failed_units(source_payload, include_pending=True)
         by_stage = {
             "generator_sync": sum(
                 unit.get("stage") == "generator_sync"
@@ -3280,12 +3398,12 @@ class App:
             ),
         }
         if not messagebox.askyesno(
-            "연결 실패 단위만 재시도",
+            "실패·미실행 연결 이어서 처리",
             "원본 보고서의 전체 단위 집합과 현재 파일 SHA-256을 먼저 "
             "재검증합니다. 하나라도 바뀌면 아무 단위도 실행하지 않고 새 "
             "계획을 요구합니다.\n\n"
-            f"Generator 실패: {by_stage['generator_sync']}개\n"
-            f"Cluster 실패: {by_stage['cluster_refresh']}개\n"
+            f"남은 Generator: {by_stage['generator_sync']}개\n"
+            f"남은 Cluster: {by_stage['cluster_refresh']}개\n"
             f"총 재시도 후보: {len(failed_units)}개\n\n"
             f"원본 보고서: {source_anchor['report']['path']}",
             parent=self.root,
@@ -3392,12 +3510,18 @@ class App:
                 "protected_success_count": len(
                     protected_success_identities
                 ),
+                "confirmed_manifest_replans": plan["confirmed_manifest_replans"],
                 "post_attempt_validations": [],
             }
 
             if not plan["units"]:
+                affected = [
+                    entry["selector"]["master"] for entry in exact_source["unit_results"]
+                    if entry.get("manifest_replan_required") and entry["unit_id"] in plan["ineligible_overlaps"]
+                ]
                 payload["retry_invalidated"] = [
-                    "all failed units overlap a previously successful unit; "
+                    "shared manifest ownership or mapping needs a fresh plan: " + ", ".join(affected)
+                    if affected else "all failed units overlap a previously successful unit; "
                     "failed-only retry is ineligible without a fresh full plan"
                 ]
                 self._finish_connected_payload(
@@ -3409,8 +3533,7 @@ class App:
                 )
                 return payload
 
-            # Keep each source failure and its retry eligibility until that
-            # unit actually starts. An earlier failure stops the pipeline.
+            # Retain each source outcome until its transaction actually starts.
             payload["status"] = "retrying"
             payload["summary"] = summarize_unit_results(
                 payload["unit_results"]
@@ -3426,7 +3549,26 @@ class App:
             retry_execution_identities = copy.deepcopy(
                 plan["current_identities"]
             )
+            retained = [member for member in runtime_units if member["unit_id"] in plan["ineligible_overlaps"]
+                        or member["unit_id"] in protected_success_identities]
+            unavailable = []
+            retried_successes = []
+            failed_guards = {}
             for retry_index, unit in enumerate(plan["units"]):
+                guard = self._guarded_failures_for(unit, failed_guards)
+                blockers = self._blocking_unresolved_units(unit, unavailable, failed_guards, retained)
+                if blockers:
+                    unavailable.append(unit)
+                    continue
+                if guard:
+                    try:
+                        validate_preserved_unit_identities(
+                            runtime_units, expected_order, guard, settings, protected_outcome="failed"
+                        )
+                    except RetryPlanInvalid as exc:
+                        payload["retry_invalidated"] = list(exc.reasons)
+                        forced_status = "stale"
+                        break
                 baseline = retry_execution_identities[unit["unit_id"]]
                 current = dependency_identity(unit, settings)
                 if current.get("digest") != baseline.get("digest"):
@@ -3539,11 +3681,23 @@ class App:
                         plan["units"][retry_index + 1:],
                         retry_execution_identities,
                         settings,
+                        manifest_publication=result.get("manifest_publication"),
                     )
                     self._record_connected_identity_rebases(
                         payload["unit_results"],
                         retry_execution_identities,
                         rebase_updates,
+                    )
+                    # Two units resumed in original order can publish to the
+                    # same resource, exactly as in the initial connected run.
+                    peer_ids = plan.get("manifest_peers", {}).get(unit["unit_id"], ())
+                    previous_updates = rebase_authorized_dependency_identities(
+                        unit, [prior for prior in retried_successes if prior["unit_id"] not in peer_ids],
+                        protected_success_identities, settings,
+                        manifest_publication=result.get("manifest_publication"),
+                    )
+                    self._record_connected_identity_rebases(
+                        payload["unit_results"], protected_success_identities, previous_updates
                     )
                 else:
                     failure = {
@@ -3572,13 +3726,19 @@ class App:
                                 ) or ()
                             ],
                         })
+                    self._failed_unit_continuation(
+                        unit, plan["units"][retry_index + 1:], retry_execution_identities,
+                        settings, attempt, report, failed_guards, failure, payload["unit_results"],
+                    )
                     update_unit_result(
                         payload["unit_results"],
                         unit["unit_id"],
                         outcome="failed",
                         failure=failure,
                     )
-                    forced_status = "failed"
+                    unavailable.append(unit)
+                    if attempt.get("ownership_lost"):
+                        forced_status = "stale" if attempt.get("publication_uncertain") else "failed"
 
                 # A Cluster retry may share generated artifacts with a unit
                 # that already succeeded. Rescan after every attempted
@@ -3598,7 +3758,10 @@ class App:
                     guarded_identities = copy.deepcopy(
                         protected_success_identities
                     )
+                    guarded_identities.update(guard)
                     for remaining_unit in plan["units"][retry_index + 1:]:
+                        if self._blocking_unresolved_units(remaining_unit, unavailable, failed_guards, retained):
+                            continue
                         guarded_identities[remaining_unit["unit_id"]] = (
                             copy.deepcopy(retry_execution_identities[
                                 remaining_unit["unit_id"]
@@ -3610,8 +3773,19 @@ class App:
                         guarded_identities,
                         settings,
                         capture_unit_ids=(unit["unit_id"],),
+                        manifest_writer=unit,
+                        manifest_peers=set(plan.get("manifest_peers", {}).get(unit["unit_id"], ())) | set(guard),
+                        manifest_publication=(
+                            attempt["result"].get("manifest_publication") if attempt["ok"] else None
+                        ),
                     )
+                    for uid in guard:
+                        failed_guards[uid]["identity"] = post_identities[uid]
                     if attempt["ok"]:
+                        for peer in peer_ids:
+                            if peer in protected_success_identities:
+                                protected_success_identities[peer] = post_identities[peer]
+                        retried_successes.append(unit)
                         protected_success_identities[unit["unit_id"]] = (
                             copy.deepcopy(post_identities[unit["unit_id"]])
                         )
@@ -4086,7 +4260,7 @@ class App:
                             result=shared_queue_result(
                                 exception_payload,
                                 job["id"],
-                                error=str(exc),
+                                error=exc,
                                 termination_state=getattr(
                                     exc, "termination_state", None
                                 ),

@@ -37,6 +37,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import xml.parsers.expat
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -47,6 +48,7 @@ REPO_DIR = TOOL_DIR.parent
 if str(REPO_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_DIR))
 
+from shared_job_queue import InterprocessMutex
 from speedtree_legacy_cluster_contract import inspect_legacy_cluster_state
 from speedtree_legacy_cluster_contract import FOREGROUND_TAGS
 from atlas_manifest_resolver import (
@@ -61,8 +63,10 @@ from cluster_blend_sync import discover_cluster_blend_relations
 from speedtree_export_options_contract import require_texture_skip_writing
 from speedtree_cli_runtime import verification_export_command
 try:
+    from . import manifest_publication
     from .process_stream import ProcessCancelled, run_streaming_process
 except ImportError:  # direct script/GUI-engine loading puts TOOL_DIR on sys.path
+    import manifest_publication
     from process_stream import ProcessCancelled, run_streaming_process
 from speedtree_pipeline_contract import speedtree_generator_guid
 
@@ -147,13 +151,32 @@ class SyncCancelled(SyncError):
         }
 
 
+class SyncConflictError(SyncError):
+    """The on-disk version belongs to another writer; retain it in place."""
+
+    reason_token = "sync_external_change"
+
+    def __init__(self, conflicts):
+        self.conflicts = tuple(dict(item) for item in conflicts)
+        evidence = ", ".join(f"{row['stage']} {row['path']}" for row in self.conflicts)
+        super().__init__(f"[{self.reason_token}] 다른 작업이 파일을 수정했습니다: {evidence}")
+
+    def as_dict(self):
+        return {"reason_token": self.reason_token, "conflicts": list(self.conflicts)}
+
+
 class TransactionRollbackError(SyncError):
     """A transaction failed and at least one restore step also failed."""
 
     reason_token = "transaction_rollback_failed"
 
-    def __init__(self, original: BaseException, rollback_errors: list[dict]):
-        self.original_error = f"{type(original).__name__}: {original}"
+    def __init__(self, original: BaseException, rollback_errors: list[dict], conflicts=()):
+        self.conflicts = tuple(conflicts)
+        if isinstance(original, TransactionRollbackError):
+            self.original_error = original.original_error
+            rollback_errors = [*original.rollback_errors, *rollback_errors]
+        else:
+            self.original_error = f"{type(original).__name__}: {original}"
         self.rollback_errors = tuple(dict(item) for item in rollback_errors)
         evidence = "; ".join(
             f"{item['operation']}:{item['path']}:{item['error']}"
@@ -163,6 +186,10 @@ class TransactionRollbackError(SyncError):
             f"[{self.reason_token}] original={self.original_error}; "
             f"rollback={evidence}"
         )
+
+    def as_dict(self):
+        return {"reason_token": self.reason_token, "original_error": self.original_error,
+                "rollback_errors": list(self.rollback_errors), "conflicts": list(self.conflicts)}
 
 
 def _raise_if_cancelled(cancel_requested) -> None:
@@ -242,33 +269,160 @@ def _spm_fingerprint(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _assert_spm_unchanged(fingerprints: dict[Path, str]) -> None:
-    """Refuse to overwrite SPMs another tool rewrote while this run computed.
+def _fingerprint_or_absent(path):
+    try:
+        return _spm_fingerprint(path)
+    except FileNotFoundError:
+        return None
 
-    Patches are built from the bytes read at plan time and the SpeedTree
-    preflight between then and the write can run for minutes, so a Cluster
-    relationship ON/OFF or a second sync finishing in that window would
-    otherwise be silently reverted by this transaction's stale text.
-    """
-    drifted = [
-        path for path, digest in fingerprints.items()
-        if not path.is_file() or _spm_fingerprint(path) != digest
-    ]
-    if drifted:
-        raise SyncError(
-            "동기화를 계산하는 동안 다른 작업이 같은 SPM을 수정했습니다. "
-            "원본을 덮어쓰지 않고 중단합니다: "
-            + ", ".join(path.name for path in drifted)
-            + "\nCluster 관계 ON/OFF 등 다른 도구가 끝난 뒤 다시 실행하세요."
-        )
+
+def _conflict(path, expected, observed, stage):
+    return SyncConflictError([{"path": str(Path(path).absolute()), "stage": stage,
+                               "expected_sha256": expected, "observed_sha256": observed}])
+
+
+def _assert_version(path, expected, stage):
+    observed = _fingerprint_or_absent(path)
+    if observed != expected:
+        raise _conflict(path, expected, observed, stage)
+
+
+def _assert_spm_unchanged(fingerprints: dict[Path, str], stage="preflight") -> None:
+    for path, expected in fingerprints.items():
+        _assert_version(path, expected, stage)
+
+
+def _spm_bytes(text: str, compressed: bool) -> bytes:
+    payload = text.encode("utf-8")
+    return gzip.compress(payload, compresslevel=9, mtime=0) if compressed else payload
 
 
 def write_spm_text(path: Path, text: str, compressed: bool) -> None:
-    path = Path(path)
-    payload = text.encode("utf-8")
-    if compressed:
-        payload = gzip.compress(payload, compresslevel=9, mtime=0)
-    path.write_bytes(payload)
+    Path(path).write_bytes(_spm_bytes(text, compressed))
+
+
+@contextmanager
+def _locked_existing_file(path):
+    """Pin the actual file while comparing and updating it; never reopen by name."""
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                           ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        # OPEN_EXISTING / FILE_SHARE_READ allows existing read handles while
+        # denying competing writes and replacement of the checked directory entry.
+        access = 0x80000000 | 0x40000000
+        handle = create(str(path), access, 1, None, 3, 0, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        flags = os.O_RDWR | os.O_BINARY
+        try:
+            fd = msvcrt.open_osfhandle(handle, flags)
+        except BaseException:
+            kernel.CloseHandle(wintypes.HANDLE(handle))
+            raise
+        with os.fdopen(fd, "r+b", buffering=0) as stream:
+            class Overlapped(ctypes.Structure):
+                _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                            ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                            ("hEvent", wintypes.HANDLE)]
+
+            # Lock the full range, including any newly appended bytes. Readers
+            # may keep the file open; they cannot read a partially written SPM.
+            offset = Overlapped()
+            if not kernel.LockFileEx(wintypes.HANDLE(handle), 3, 0, wintypes.DWORD(-1),
+                                     wintypes.DWORD(-1), ctypes.byref(offset)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            yield stream
+    else:
+        import fcntl
+        with path.open("r+b", buffering=0) as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield stream
+
+
+def _write_locked_bytes(stream, payload):
+    stream.seek(0)
+    if stream.write(payload) != len(payload):
+        raise OSError("incomplete Sync write")
+    stream.truncate()
+    os.fsync(stream.fileno())
+
+
+def _publish_file(path, expected, payload, stage):
+    """Compare against the opened SPM, updating exactly that file version."""
+    try:
+        with _locked_existing_file(path) as stream:
+            before = stream.read()
+            observed = hashlib.sha256(before).hexdigest()
+            if observed != expected:
+                raise _conflict(path, expected, observed, stage)
+            if os.name != "nt" and not os.path.samestat(os.fstat(stream.fileno()), path.stat()):
+                raise _conflict(path, expected, _fingerprint_or_absent(path), stage)
+            if payload != before:
+                try:
+                    _write_locked_bytes(stream, payload)
+                except Exception as original:
+                    try:
+                        _write_locked_bytes(stream, before)
+                    except Exception as restore:
+                        raise TransactionRollbackError(original, [{"operation": "restore_write",
+                            "path": str(path), "error": str(restore)}]) from original
+                    raise
+    except FileNotFoundError as exc:
+        raise _conflict(path, expected, None, stage) from exc
+
+
+class _SyncWrites:
+    """Keep rollback ownership only after the guarded publication succeeded."""
+
+    def __init__(self):
+        self.written = []
+
+    def publish(self, path, expected, payload, backup):
+        published = hashlib.sha256(payload).hexdigest()
+        _publish_file(path, expected, payload, "publish")
+        if published != expected:
+            self.written.append((path, published, backup, expected))
+        return published
+
+    def rollback(self, original):
+        conflicts = list(getattr(original, "conflicts", ()))
+        failures = []
+        for path, published, backup, expected in reversed(self.written):
+            try:
+                # If an editor already owns the name, its bytes take precedence
+                # even when our backup has independently become unavailable.
+                _assert_version(path, published, "rollback")
+                prior = backup.read_bytes()
+                if hashlib.sha256(prior).hexdigest() != expected:
+                    raise OSError(f"Sync backup no longer matches its snapshot: {backup}")
+                _publish_file(path, published, prior, "rollback")
+            except SyncConflictError as exc:
+                conflicts.extend(exc.conflicts)
+            except Exception as exc:
+                failures.append({"operation": "restore_spm",
+                                 "path": str(path), "error": f"{type(exc).__name__}: {exc}"})
+        additional_conflicts = len(conflicts) > len(getattr(original, "conflicts", ()))
+        if failures or (additional_conflicts and isinstance(original, TransactionRollbackError)):
+            raise TransactionRollbackError(original, failures, conflicts) from original
+        if additional_conflicts:
+            raise SyncConflictError(conflicts) from original
+
+
+def _copy_verified_backup(path, backup, expected):
+    try:
+        shutil.copy2(path, backup)
+    except FileNotFoundError:
+        _assert_version(path, expected, "backup")
+        raise
+    observed = _spm_fingerprint(backup)
+    if observed != expected:
+        raise _conflict(path, expected, observed, "backup")
 
 
 def _section_match(text: str, tag: str):
@@ -571,6 +725,7 @@ class BaseSyncResult:
     created_base: bool = False
     added_node_details: list[dict[str, str]] = field(default_factory=list)
     removed_node_details: list[dict[str, str]] = field(default_factory=list)
+    local_placement_details: list[dict[str, str]] = field(default_factory=list)
     changed_properties: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -678,6 +833,10 @@ class SyncPlan:
             lines.extend(
                 f"  - 자식 Generator 삭제: {detail['path']} ({detail['type']})"
                 for detail in item.removed_node_details
+            )
+            lines.extend(
+                f"  로컬 BaseRef 배치 경로 보존: {detail['name']} ({detail['guid']})"
+                for detail in item.local_placement_details
             )
             lines.extend(f"  ⚠ {warning}" for warning in item.warnings)
             for detail in item.added_node_details:
@@ -1280,15 +1439,41 @@ class SPMDocument:
         }
         self.children: dict[str, list[str]] = defaultdict(list)
         self.parent: dict[str, str] = {}
+        incoming: dict[str, list[str]] = defaultdict(list)
         self.link_by_pair: dict[tuple[str, str], ET.Element] = {}
         for link in self.links:
             source = _child_text(link, "SourceGUID")
             target = _child_text(link, "TargetGUID")
             self.children[source].append(target)
+            incoming[target].append(source)
             self.parent[target] = source
             self.link_by_pair[(source, target)] = link
         for source in list(self.children):
             self.children[source].sort(key=self._sort_key)
+        # Even when an ancestor is surplus to the mapped master tree, its
+        # edge and transform still place the follower's local references.
+        self.reference_guids = {self.generator_guid(ref) for ref in self.base_refs()}
+        self.placement_ancestors = set(self.reference_guids)
+        pending = list(self.reference_guids)
+        while pending:
+            for parent in incoming.get(pending.pop(), ()):
+                if parent not in self.placement_ancestors:
+                    self.placement_ancestors.add(parent)
+                    pending.append(parent)
+        self.shared_children = {guid for guid, parents in incoming.items() if len(parents) > 1}
+
+    def governed_children(self, guid: str) -> list[str]:
+        return [child for child in self.child_guids(guid) if child not in self.reference_guids]
+
+    def removable_subtrees(self, guid: str):
+        """Keep local reference paths intact while pruning their surplus side branches."""
+        if guid in self.shared_children:
+            raise SyncError(f"{self.path.name}: 삭제할 Generator의 부모 연결이 여러 개입니다: {guid}")
+        if guid not in self.placement_ancestors:
+            yield guid
+        elif guid not in self.reference_guids:
+            for child in self.governed_children(guid):
+                yield from self.removable_subtrees(child)
 
     def _sort_key(self, guid: str) -> tuple[int, int]:
         generator = self.by_guid.get(guid)
@@ -1662,10 +1847,12 @@ def standardize_base_colors(
     document: SPMDocument,
     categories: dict[str, str | None],
     preserve_foreground_guids: set[str] | None = None,
+    local_placement_roots: set[str] | None = None,
 ) -> tuple[int, list[str]]:
     updates = 0
     warnings: list[str] = []
     preserve_foreground_guids = preserve_foreground_guids or set()
+    local_placement_roots = local_placement_roots or set()
     processed: set[str] = set()
     for base in document.base_nodes():
         name = document.generator_name(base)
@@ -1673,13 +1860,17 @@ def standardize_base_colors(
         # the managed Bases, leaving independent palettes under local control.
         if name not in categories:
             continue
-        category = categories[name] or classify_base_name(name)
+        category = categories[name]
         if category not in CATEGORY_COLORS:
             warnings.append(f"색 분류가 없는 Base: {name}")
             continue
         regular_color = base_role_color(category, name)
-        member_guids = [document.generator_guid(base), *document.descendants(document.generator_guid(base))]
-        for guid in member_guids:
+        member_guids = [document.generator_guid(base)]
+        while member_guids:
+            guid = member_guids.pop()
+            if guid in processed or guid in local_placement_roots:
+                continue
+            member_guids.extend(document.governed_children(guid))
             node = document.by_guid.get(guid)
             if node is not None and set_icon_palette(
                     node, regular_color,
@@ -2144,6 +2335,8 @@ def clone_subtree(
     detail_path: str = "",
 ) -> str | None:
     source = source_document.by_guid[source_guid]
+    if source_guid in source_document.shared_children:
+        raise SyncError(f"{source_document.path.name}: 복제할 Generator의 부모 연결이 여러 개입니다: {source_guid}")
     if source_document.generator_type(source) == "BaseRef":
         result.warnings.append(
             f"BaseRef는 파일별 배치이므로 자동 추가하지 않음: "
@@ -2203,7 +2396,7 @@ def clone_subtree(
     # Make the new node visible to recursive calls without a full rebuild.
     target_document.by_guid[new_guid] = clone
     target_document.children[target_parent_guid].append(new_guid)
-    for child_guid in source_document.child_guids(source_guid):
+    for child_guid in source_document.governed_children(source_guid):
         clone_subtree(
             source_document,
             target_document,
@@ -2221,7 +2414,7 @@ def clone_subtree(
 
 def _children_by_type(document: SPMDocument, guid: str) -> dict[str, list[str]]:
     grouped: dict[str, list[str]] = defaultdict(list)
-    for child_guid in document.child_guids(guid):
+    for child_guid in document.governed_children(guid):
         child = document.by_guid.get(child_guid)
         if child is not None:
             grouped[document.generator_type(child)].append(child_guid)
@@ -2239,7 +2432,7 @@ def _collect_subtree_details(
     if generator is None:
         return []
     generator_type = document.generator_type(generator)
-    if exclude_source_baseref and generator_type == "BaseRef":
+    if exclude_source_baseref and guid in document.reference_guids:
         return []
     name = document.generator_name(generator)
     current_path = f"{path_prefix} > {name}" if path_prefix else name
@@ -2279,16 +2472,19 @@ def remove_generator_subtree(
         )
         return 0
 
+    if guid in document.placement_ancestors:
+        result.local_placement_details.append({
+            "guid": guid, "name": document.generator_name(generator),
+            "type": document.generator_type(generator), "base": result.target_base,
+        })
+        removable = list(document.removable_subtrees(guid))
+        return sum(remove_generator_subtree(document, child, result, path_prefix) for child in removable)
+
     removed_guids = {guid, *document.descendants(guid)}
-    protected_refs = [
-        document.generator_guid(ref) for ref in document.base_refs()
-        if document.generator_guid(ref) in removed_guids
-    ]
-    if protected_refs:
+    shared = sorted(removed_guids & document.shared_children)
+    if shared:
         raise SyncError(
-            f"{document.path.name}: 자식 전용 Generator '{document.generator_name(generator)}' "
-            f"({guid}) 아래에 로컬 BaseRef가 있어 배치를 유지한 채 삭제할 수 없습니다. "
-            f"BaseRef 연결을 확인하세요: {', '.join(protected_refs)}"
+            f"{document.path.name}: 삭제할 Generator의 부모 연결이 여러 개입니다: {', '.join(shared)}"
         )
     details = _collect_subtree_details(
         document,
@@ -2351,6 +2547,9 @@ def sync_subtree(
 ) -> None:
     source = source_document.by_guid[source_guid]
     target = target_document.by_guid[target_guid]
+    for document, guid in ((source_document, source_guid), (target_document, target_guid)):
+        if guid in document.shared_children:
+            raise SyncError(f"{document.path.name}: 공통 Generator의 부모 연결이 여러 개입니다: {guid}")
     result.matched_nodes += 1
     if source_document.generator_type(source) != "BaseRef":
         count, names = sync_generator_properties(source, target)
@@ -2407,11 +2606,7 @@ def sync_subtree(
                     extra = _ensure_generator_extra(target_document.by_guid[new_guid])
                     _set_child_text(extra, "m_nOrderValue", str(last_order))
         for target_child in target_children[paired:]:
-            remove_generator_subtree(
-                target_document,
-                target_child,
-                result,
-            )
+            remove_generator_subtree(target_document, target_child, result)
 
 
 def _set_base_ref_filter(generator: ET.Element, value: str) -> bool:
@@ -2580,10 +2775,8 @@ def source_base_categories(
     result: dict[str, str | None] = {}
     for base in source_document.base_nodes():
         name = source_document.generator_name(base)
-        result[name] = (
-            overrides.get(name)
-            or overrides.get(canonical_base_name(name))
-            or classify_base_name(name)
+        result[name] = overrides.get(
+            name, overrides.get(canonical_base_name(name), classify_base_name(name))
         )
     return result
 
@@ -2771,6 +2964,9 @@ def build_sync_plan(
         target,
         target_color_categories,
         preserve_foreground_guids=legacy_cluster_guids,
+        local_placement_roots={
+            detail["guid"] for result in plan.base_results for detail in result.local_placement_details
+        },
     )
     plan.target_color_updates = target_color_updates
     plan.warnings.extend(color_warnings)
@@ -2839,7 +3035,7 @@ def base_sync_signature(
             return {
                 "type": document.generator_type(generator),
                 "properties": props,
-                "children": [visit(child) for child in document.child_guids(guid)],
+                "children": [visit(child) for child in document.governed_children(guid)],
             }
 
         payload.append({"base": canonical_base_name(base_name), "category": category,
@@ -2851,6 +3047,8 @@ def base_sync_signature(
 def _managed_target_payload(
     target_document: SPMDocument,
     target_guid: str,
+    source_document: SPMDocument,
+    source_guid: str | None = None,
 ) -> dict[str, object]:
     """Hash all master-governed follower structure, including new extras."""
 
@@ -2863,11 +3061,17 @@ def _managed_target_payload(
                 properties.append(_normalized_xml(prop))
     children = []
     target_groups = _children_by_type(target_document, target_guid)
+    source_groups = _children_by_type(source_document, source_guid) if source_guid else {}
     for generator_type in sorted(target_groups):
-        if generator_type == "BaseRef":
-            continue
-        for child_guid in target_groups[generator_type]:
-            children.append(_managed_target_payload(target_document, child_guid))
+        matches = source_groups.get(generator_type, [])
+        for index, child in enumerate(target_groups[generator_type]):
+            if index < len(matches):
+                children.append(_managed_target_payload(
+                    target_document, child, source_document, matches[index]
+                ))
+            else:
+                for removable in target_document.removable_subtrees(child):
+                    children.append(_managed_target_payload(target_document, removable, source_document))
     return {
         "type": target_document.generator_type(target),
         "properties": properties,
@@ -2899,7 +3103,8 @@ def target_sync_signature(
             "target": canonical_base_name(target_name),
             "source": canonical_base_name(source_name),
             "tree": _managed_target_payload(
-                target_document, target_document.generator_guid(target_base)
+                target_document, target_document.generator_guid(target_base),
+                source_document, source_document.generator_guid(source_base),
             ),
         })
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -2915,10 +3120,12 @@ def _structure_delta(
     target_base_name: str = "",
     missing_details: list[dict[str, str]] | None = None,
     remove_details: list[dict[str, str]] | None = None,
-) -> tuple[int, int, int]:
+    local_details: list[dict[str, str]] | None = None,
+) -> tuple[int, int, int, int]:
     common = 1
     missing = 0
     remove = 0
+    local = 0
     source_groups = _children_by_type(source_document, source_guid)
     target_groups = _children_by_type(target_document, target_guid)
     for generator_type in sorted(set(source_groups) | set(target_groups)):
@@ -2926,15 +3133,16 @@ def _structure_delta(
         target_children = target_groups.get(generator_type, [])
         paired = min(len(source_children), len(target_children))
         for index in range(paired):
-            child_common, child_missing, child_remove = _structure_delta(
+            child_common, child_missing, child_remove, child_local = _structure_delta(
                 source_document, target_document,
                 source_children[index], target_children[index],
                 source_base_name, target_base_name,
-                missing_details, remove_details,
+                missing_details, remove_details, local_details,
             )
             common += child_common
             missing += child_missing
             remove += child_remove
+            local += child_local
         for source_child in source_children[paired:]:
             details = _collect_subtree_details(
                 source_document,
@@ -2946,16 +3154,21 @@ def _structure_delta(
             if missing_details is not None:
                 missing_details.extend(details)
         for target_child in target_children[paired:]:
-            details = _collect_subtree_details(
-                target_document,
-                target_child,
-                target_base_name,
-                exclude_source_baseref=True,
-            )
-            remove += len(details)
-            if remove_details is not None:
-                remove_details.extend(details)
-    return common, missing, remove
+            if target_child in target_document.placement_ancestors:
+                local += 1
+                if local_details is not None:
+                    node = target_document.by_guid[target_child]
+                    local_details.append({
+                        "guid": target_child, "base": target_base_name,
+                        "name": target_document.generator_name(node),
+                        "type": target_document.generator_type(node),
+                    })
+            for removable in target_document.removable_subtrees(target_child):
+                details = _collect_subtree_details(target_document, removable, target_base_name)
+                remove += len(details)
+                if remove_details is not None:
+                    remove_details.extend(details)
+    return common, missing, remove, local
 
 
 def compare_base_structure(
@@ -2987,7 +3200,7 @@ def compare_base_structure(
             totals["mapping_errors"] += 1
             continue
         used_source.add(source_document.generator_name(source_base))
-        common, missing, remove = _structure_delta(
+        common, missing, remove, local = _structure_delta(
             source_document, target_document,
             source_document.generator_guid(source_base),
             target_document.generator_guid(target_base),
@@ -2995,10 +3208,12 @@ def compare_base_structure(
             target_document.generator_name(target_base),
             totals.get("missing_details") if include_details else None,
             totals.get("remove_details") if include_details else None,
+            totals.get("target_local_details") if include_details else None,
         )
         totals["common"] += common
         totals["missing"] += missing
         totals["remove"] += remove
+        totals["target_local"] += local
     for source_base in source_document.base_nodes():
         source_name = source_document.generator_name(source_base)
         if source_name not in used_source:
@@ -3024,11 +3239,15 @@ def load_manifest_snapshot(folder: Path) -> tuple[dict, str | None]:
 
     folder = Path(folder)
     path = folder / MANIFEST_NAME
+    if manifest_publication.has_pending(path):
+        with InterprocessMutex(path, timeout=10).acquire():
+            manifest_publication.recover_pending(path)
     raw = None
     for _attempt in range(2):
         try:
             before = path.stat()
-            candidate = path.read_bytes()
+            with manifest_publication.open_committed(path) as stream:
+                candidate = stream.read()
             after = path.stat()
         except FileNotFoundError:
             if not path.exists():
@@ -3067,31 +3286,50 @@ def load_manifest(folder: Path) -> dict:
 def _assert_manifest_unchanged(
     folder: Path,
     expected_fingerprint: str | None,
+    stage="preflight",
 ) -> None:
-    path = Path(folder) / MANIFEST_NAME
-    if not path.exists():
-        current_fingerprint = None
-    else:
-        _manifest, current_fingerprint = load_manifest_snapshot(folder)
-    if current_fingerprint != expected_fingerprint:
-        raise SyncError(
-            "동기화를 계산하는 동안 다른 작업이 관계 설정 파일을 "
-            f"수정했습니다. 변경을 덮어쓰지 않고 중단합니다: {path}"
-        )
+    _assert_version(Path(folder) / MANIFEST_NAME, expected_fingerprint, stage)
 
 
-def save_manifest(folder: Path, manifest: dict) -> Path:
+def _manifest_bytes(manifest: dict) -> bytes:
+    # Preserve the native newlines previously produced by Path.write_text.
+    return (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").replace("\n", os.linesep).encode("utf-8")
+
+
+_UNCONDITIONAL_MANIFEST = object()
+
+
+def save_manifest(folder: Path, manifest: dict, *, expected_fingerprint=_UNCONDITIONAL_MANIFEST) -> Path:
     folder = Path(folder)
     path = folder / MANIFEST_NAME
-    temporary = folder / f".{MANIFEST_NAME}.{uuid.uuid4().hex}.tmp"
-    try:
-        temporary.write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    payload = _manifest_bytes(manifest)
+    with InterprocessMutex(path, timeout=10).acquire():
+        if manifest_publication.has_pending(path):
+            manifest_publication.recover_pending(path)
+        if expected_fingerprint is not _UNCONDITIONAL_MANIFEST:
+            _assert_version(path, expected_fingerprint, "publish")
+            if expected_fingerprint is not None:
+                observed = manifest_publication.publish_existing(path, expected_fingerprint, payload)
+                if observed != expected_fingerprint:
+                    raise _conflict(path, expected_fingerprint, observed, "publish")
+                return path
+
+        temporary = folder / f".{MANIFEST_NAME}.{uuid.uuid4().hex}.tmp"
+        try:
+            temporary.write_bytes(payload)
+            if expected_fingerprint is None:
+                # An external program may create the manifest after the check.
+                try:
+                    if os.name == "nt":
+                        os.rename(temporary, path)
+                    else:
+                        os.link(temporary, path)
+                except FileExistsError as exc:
+                    raise _conflict(path, None, _fingerprint_or_absent(path), "publish") from exc
+            else:
+                os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
     return path
 
 
@@ -3113,6 +3351,24 @@ def relation_index(manifest: dict) -> dict[str, dict]:
     return result
 
 
+def assignment_relation(manifest: dict, filename: str) -> tuple:
+    """Ownership and confirmed mapping, independent of sync history."""
+    relations = []
+    for group in manifest.get("groups", []):
+        if group.get("master") == filename:
+            relations.append(("master", filename))
+        for row in group.get("followers", []):
+            if row.get("file") == filename:
+                relations.append((
+                    "follower", group["master"], row.get("base_map"), row.get("base_map_confirmed")
+                ))
+    if filename in manifest.get("independent", []):
+        relations.append(("independent",))
+    if len(relations) > 1:
+        raise SyncError(f"{filename}의 계보에 소유자가 여러 개 있습니다. 관계 설정을 확인하세요.")
+    return relations[0] if relations else ("unassigned",)
+
+
 def _remove_relation(manifest: dict, filename: str) -> None:
     manifest["independent"] = [item for item in manifest.get("independent", []) if item != filename]
     new_groups = []
@@ -3128,6 +3384,8 @@ def _remove_relation(manifest: dict, filename: str) -> None:
 
 
 def set_master(manifest: dict, filename: str) -> dict:
+    if assignment_relation(manifest, filename) == ("master", filename):
+        return manifest
     _remove_relation(manifest, filename)
     manifest.setdefault("groups", []).append({
         "master": filename,
@@ -3141,6 +3399,9 @@ def promote_master(
     folder: Path,
     filename: str,
     verify_callback=None,
+    *,
+    assignments=(),
+    expected_manifest: dict | None = None,
 ) -> dict:
     """Promote one SPM and standardize its master-side Base data immediately."""
 
@@ -3150,21 +3411,28 @@ def promote_master(
         raise SyncError(f"마스터 SPM이 없습니다: {master_path}")
 
     manifest, manifest_fingerprint = load_manifest_snapshot(folder)
+    if expected_manifest is not None and manifest != expected_manifest:
+        raise SyncError(f"승격 직전에 관계 설정이 변경되었습니다: {filename}")
+    was_master = assignment_relation(manifest, filename) == ("master", filename)
+    if was_master and assignments:
+        manifest = save_follower_assignments(folder, manifest, manifest_fingerprint, filename, assignments)
+        return {
+            "manifest": manifest, "master": str(master_path), "changed": False,
+            "color_updates": 0, "reference_renames": [], "warnings": [], "backup_dir": None,
+        }
     set_master(manifest, filename)
+    assign_confirmed_followers(manifest, filename, assignments)
     group = find_group(manifest, filename)
     document, rendered, color_updates, reference_renames, warnings = (
-        standardize_master_document(master_path)
+        standardize_master_document(master_path, group.get("base_categories"))
     )
-    categories = source_base_categories(document)
-    group["base_categories"] = categories
+    if not was_master:
+        group["base_categories"] = source_base_categories(document)
     original_text, compressed, current_fingerprint = read_spm_snapshot(
         master_path
     )
     if current_fingerprint != document.source_fingerprint:
-        raise SyncError(
-            "마스터 승격을 계산하는 동안 다른 작업이 같은 SPM을 "
-            f"수정했습니다. 원본을 덮어쓰지 않고 중단합니다: {filename}"
-        )
+        raise _conflict(master_path, document.source_fingerprint, current_fingerprint, "preflight")
     changed = rendered != original_text
 
     validate_xml_text(rendered)
@@ -3176,42 +3444,43 @@ def promote_master(
     })
     _assert_manifest_unchanged(folder, manifest_fingerprint)
 
+    if was_master and not changed:
+        return {
+            "manifest": manifest, "master": str(master_path), "changed": False,
+            "color_updates": color_updates, "reference_renames": reference_renames,
+            "warnings": warnings, "backup_dir": None,
+        }
+
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_dir = folder / BACKUP_SUBDIR / f"master_promotion_{stamp}"
     backup_dir.mkdir(parents=True, exist_ok=False)
     master_backup = backup_dir / f"01_{filename}"
-    shutil.copy2(master_path, master_backup)
-
+    _copy_verified_backup(master_path, master_backup, document.source_fingerprint)
     manifest_path = folder / MANIFEST_NAME
-    manifest_existed = manifest_path.is_file()
     manifest_backup = backup_dir / f"00_{MANIFEST_NAME}"
-    if manifest_existed:
-        shutil.copy2(manifest_path, manifest_backup)
+    if manifest_fingerprint is not None:
+        _copy_verified_backup(manifest_path, manifest_backup, manifest_fingerprint)
 
-    manifest_write_attempted = False
+    writes = _SyncWrites()
+    current_master = document.source_fingerprint
     try:
         if changed:
-            _assert_spm_unchanged({
-                master_path: document.source_fingerprint,
-            })
             _assert_manifest_unchanged(folder, manifest_fingerprint)
-            write_spm_text(master_path, rendered, compressed)
+            payload = _spm_bytes(rendered, compressed)
+            current_master = writes.publish(master_path, document.source_fingerprint, payload, master_backup)
             written, written_compressed = read_spm_text(master_path)
             if written != rendered or written_compressed != compressed:
+                _assert_version(master_path, current_master, "verify")
                 raise SyncError(f"저장 후 바이트 검증 실패: {filename}")
             SPMDocument(master_path, written, compressed, full=True).validate()
             if verify_callback is not None:
                 verify_callback(master_path)
+        _assert_version(master_path, current_master, "verify")
         _assert_manifest_unchanged(folder, manifest_fingerprint)
-        manifest_write_attempted = True
-        save_manifest(folder, manifest)
-    except Exception:
-        shutil.copy2(master_backup, master_path)
-        if manifest_write_attempted:
-            if manifest_existed and manifest_backup.is_file():
-                shutil.copy2(manifest_backup, manifest_path)
-            elif not manifest_existed:
-                manifest_path.unlink(missing_ok=True)
+        if not was_master:
+            save_manifest(folder, manifest, expected_fingerprint=manifest_fingerprint)
+    except Exception as exc:
+        writes.rollback(exc)
         raise
 
     return {
@@ -3237,7 +3506,7 @@ def validate_follower_selection(manifest: dict, filenames: set[str]) -> None:
     for group in manifest.get("groups", []):
         children = group.get("followers") or []
         master = group.get("master")
-        if master in filenames and children:
+        if master in filenames and any(child.get("file") not in filenames for child in children):
             raise SyncError(
                 f"{master}에는 연결된 자식이 {len(children)}개 있습니다. "
                 "자식의 기존 매핑을 보존하려면 먼저 각 자식을 다른 마스터에 "
@@ -3256,6 +3525,8 @@ def assign_follower(
         raise SyncError(f"마스터를 자신의 자식으로 연결할 수 없습니다: {master}")
     group = find_group(manifest, master)
     validate_follower_selection(manifest, {filename})
+    if assignment_relation(manifest, filename) == ("follower", master, base_map, confirmed):
+        return manifest
     _remove_relation(manifest, filename)
     group.setdefault("followers", []).append({
         "file": filename,
@@ -3267,6 +3538,28 @@ def assign_follower(
     })
     group["followers"].sort(key=lambda item: item.get("file", "").casefold())
     return manifest
+
+
+def assign_confirmed_followers(manifest: dict, master: str, assignments) -> None:
+    """Move explicitly mapped children before demoting an emptied source group."""
+    names = {name for name, _mapping in assignments}
+    if master in names or len(names) != len(assignments):
+        raise SyncError("자식 연결 대상에 마스터 자신 또는 중복된 파일이 있습니다.")
+    validate_follower_selection(manifest, names)
+    for name in names | {master}:
+        assignment_relation(manifest, name)
+    masters = {group.get("master") for group in manifest.get("groups", [])}
+    for name, mapping in sorted(assignments, key=lambda entry: entry[0] in masters):
+        assign_follower(manifest, master, name, mapping)
+
+
+def save_follower_assignments(folder, manifest, fingerprint, master, assignments) -> dict:
+    updated = copy.deepcopy(manifest)
+    assign_confirmed_followers(updated, master, assignments)
+    _assert_manifest_unchanged(folder, fingerprint)
+    if updated != manifest:
+        save_manifest(folder, updated, expected_fingerprint=fingerprint)
+    return updated
 
 
 def scan_exact_folders(
@@ -3526,10 +3819,10 @@ def apply_pass_repair_transaction(
             [(spm_path, rendered, document.compressed)],
             verify_callback,
         )
-    if spm_path.read_bytes() != original_bytes:
-        raise SyncError(
-            f"사전검사 중 파일이 변경되어 Pass 복구를 중단했습니다: {spm_path.name}"
-        )
+    expected = hashlib.sha256(original_bytes).hexdigest()
+    if expected != document.source_fingerprint:
+        raise _conflict(spm_path, expected, document.source_fingerprint, "preflight")
+    _assert_version(spm_path, expected, "preflight")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_dir = spm_path.parent / BACKUP_SUBDIR / f"pass_repair_{stamp}"
@@ -3538,7 +3831,7 @@ def apply_pass_repair_transaction(
     temporary = spm_path.with_name(
         f".__spm_pass_repair_{uuid.uuid4().hex[:10]}_{spm_path.name}"
     )
-    replaced_original = False
+    writes = _SyncWrites()
     try:
         write_spm_text(temporary, rendered, document.compressed)
         candidate_text, candidate_compressed = read_spm_text(temporary)
@@ -3547,28 +3840,22 @@ def apply_pass_repair_transaction(
         )
         candidate.validate(candidate_text)
 
-        shutil.copy2(spm_path, spm_backup)
-        if spm_backup.read_bytes() != original_bytes:
-            raise SyncError(
-                f"백업 직전 파일이 변경되어 Pass 복구를 중단했습니다: {spm_path.name}"
-            )
+        _copy_verified_backup(spm_path, spm_backup, expected)
         autosave_path = spm_path.with_name(f"~{spm_path.stem}.sbk")
         if autosave_path.is_file():
             shutil.copy2(autosave_path, backup_dir / f"02_{autosave_path.name}")
-        # Keep the final comparison adjacent to the atomic replacement so an
-        # open Modeler or OneDrive update is far less likely to be overwritten.
-        if spm_path.read_bytes() != original_bytes:
-            raise SyncError(
-                f"저장 직전 파일이 변경되어 Pass 복구를 중단했습니다: {spm_path.name}"
-            )
+        published = _spm_fingerprint(temporary)
+        # Publish the already validated sibling in one rename. If a later
+        # check fails, restore the backup only while this publication is current.
+        _assert_version(spm_path, expected, "publish")
         os.replace(temporary, spm_path)
-        replaced_original = True
+        writes.written.append((spm_path, published, spm_backup, expected))
         written_text, written_compressed = read_spm_text(spm_path)
         written = SPMDocument(spm_path, written_text, written_compressed, full=True)
         written.validate(written_text)
-    except Exception:
-        if replaced_original:
-            shutil.copy2(spm_backup, spm_path)
+        _assert_version(spm_path, published, "verify")
+    except Exception as exc:
+        writes.rollback(exc)
         raise
     finally:
         temporary.unlink(missing_ok=True)
@@ -3715,6 +4002,8 @@ def build_group_sync_plans(
     master_name: str,
     follower_names: list[str] | None = None,
     progress_callback=None,
+    *,
+    expected_manifest_fingerprint=_UNCONDITIONAL_MANIFEST,
 ) -> dict[str, object]:
     """Build one normalized master plus all selected follower patches in memory."""
 
@@ -3722,6 +4011,9 @@ def build_group_sync_plans(
     if progress_callback is not None:
         progress_callback("설정과 마스터 읽는 중", 2)
     manifest, manifest_fingerprint = load_manifest_snapshot(folder)
+    if (expected_manifest_fingerprint is not _UNCONDITIONAL_MANIFEST
+            and expected_manifest_fingerprint != manifest_fingerprint):
+        raise _conflict(folder / MANIFEST_NAME, expected_manifest_fingerprint, manifest_fingerprint, "preflight")
     group = find_group(manifest, master_name)
     configured = {item.get("file"): item for item in group.get("followers", [])}
     selected = follower_names or list(configured)
@@ -3765,6 +4057,15 @@ def build_group_sync_plans(
     }
 
 
+def _report_committed(result, callback, message):
+    if callback is not None:
+        try:
+            callback(message, 100)
+        except Exception as exc:
+            result["progress_warning"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
 def apply_group_transaction(
     folder: Path,
     master_name: str,
@@ -3777,6 +4078,8 @@ def apply_group_transaction(
     process_output_callback=None,
     cancel_requested=None,
     skip_blocked_scale: bool = False,
+    *,
+    expected_manifest_fingerprint=_UNCONDITIONAL_MANIFEST,
 ) -> dict:
     """Preflight, backup, write, verify, and rollback a whole master group.
 
@@ -3789,6 +4092,7 @@ def apply_group_transaction(
         master_name,
         follower_names,
         progress_callback=progress_callback,
+        expected_manifest_fingerprint=expected_manifest_fingerprint,
     )
     _raise_if_cancelled(cancel_requested)
     folder = prepared["folder"]
@@ -3800,6 +4104,19 @@ def apply_group_transaction(
     master_hash = prepared["master_hash"]
     plans = prepared["plans"]
     manifest_fingerprint = prepared["manifest_fingerprint"]
+    requested_followers = sorted(selected, key=str.casefold)
+
+    def publication():
+        # Hash the producer's intended bytes, never a later read that could
+        # accidentally attest a concurrent writer's replacement.
+        return {
+            "path": str((folder / MANIFEST_NAME).absolute()),
+            "before_sha256": manifest_fingerprint,
+            "after_sha256": hashlib.sha256(_manifest_bytes(manifest)).hexdigest(),
+            "master": master_name,
+            "followers": requested_followers,
+            "updated_followers": sorted(selected, key=str.casefold),
+        }
 
     # Every patch below is built from the bytes just read, so remember them and
     # re-check right before the write.
@@ -3887,14 +4204,13 @@ def apply_group_transaction(
         _assert_spm_unchanged(plan_fingerprints)
         _assert_manifest_unchanged(folder, manifest_fingerprint)
         _raise_if_cancelled(cancel_requested)
-        save_manifest(folder, manifest)
-        if progress_callback is not None:
-            progress_callback("이미 최신 · 관계 정보 확인 완료", 100)
-        return {
+        save_manifest(folder, manifest, expected_fingerprint=manifest_fingerprint)
+        return _report_committed({
             "status": "up_to_date", "changed_files": [], "backup_dir": None,
+            "manifest_publication": publication(),
             "plans": plans, "master_hash": master_hash,
             "scale_skipped": scale_skipped,
-        }
+        }, progress_callback, "이미 최신 · 관계 정보 확인 완료")
 
     # All in-memory patches must be valid before the first filesystem mutation.
     for path, text, _compressed in patches:
@@ -3938,8 +4254,9 @@ def apply_group_transaction(
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_dir = folder / BACKUP_SUBDIR / f"generator_sync_{stamp}"
     backup_dir.mkdir(parents=True, exist_ok=False)
-    backups: list[tuple[Path, Path]] = []
-    manifest_write_attempted = False
+    backups = {}
+    writes = _SyncWrites()
+    expected_versions = dict(plan_fingerprints)
     manifest_path = folder / MANIFEST_NAME
     manifest_existed = manifest_fingerprint is not None
     manifest_backup = backup_dir / f"00_{MANIFEST_NAME}"
@@ -3954,14 +4271,14 @@ def apply_group_transaction(
                 )
             _raise_if_cancelled(cancel_requested)
             backup = backup_dir / f"{index:02d}_{path.name}"
-            shutil.copy2(path, backup)
-            backups.append((path, backup))
-        if manifest_path.is_file():
-            shutil.copy2(manifest_path, manifest_backup)
+            _copy_verified_backup(path, backup, plan_fingerprints[path])
+            backups[path] = backup
+        if manifest_existed:
+            _copy_verified_backup(manifest_path, manifest_backup, manifest_fingerprint)
         # The master remains read-only, but must still be the exact source
         # snapshot used to calculate every follower patch.
-        _assert_spm_unchanged(plan_fingerprints)
-        _assert_manifest_unchanged(folder, manifest_fingerprint)
+        _assert_spm_unchanged(plan_fingerprints, stage="backup")
+        _assert_manifest_unchanged(folder, manifest_fingerprint, stage="backup")
         for index, (path, text, compressed) in enumerate(patches, start=1):
             _raise_if_cancelled(cancel_requested)
             if progress_callback is not None:
@@ -3970,14 +4287,17 @@ def apply_group_transaction(
                     86 + round(8 * index / max(1, len(patches))),
                 )
             _raise_if_cancelled(cancel_requested)
-            write_spm_text(path, text, compressed)
+            payload = _spm_bytes(text, compressed)
+            expected_versions[path] = writes.publish(path, plan_fingerprints[path], payload, backups[path])
             _raise_if_cancelled(cancel_requested)
-        for path, text, _compressed in patches:
-            written, _ = read_spm_text(path)
-            if written != text:
+        for path, text, compressed in patches:
+            written, saved_compressed, saved_hash = read_spm_snapshot(path)
+            if saved_hash != expected_versions[path]:
+                raise _conflict(path, expected_versions[path], saved_hash, "verify")
+            if written != text or saved_compressed != compressed:
                 raise SyncError(f"저장 후 바이트 검증 실패: {path.name}")
             validate_xml_text(written)
-            SPMDocument(path, written, path.read_bytes().startswith(b"\x1f\x8b"), full=True).validate()
+            SPMDocument(path, written, saved_compressed, full=True).validate()
 
         # Custom callbacks are retained as post-write transaction tests.  The
         # built-in SpeedTree path has already verified identical temp bytes.
@@ -4006,61 +4326,21 @@ def apply_group_transaction(
             )
         _assert_manifest_unchanged(folder, manifest_fingerprint)
         _raise_if_cancelled(cancel_requested)
-        manifest_write_attempted = True
-        save_manifest(folder, manifest)
-        if progress_callback is not None:
-            progress_callback("관계 정보 저장 완료", 100)
+        for path, expected in expected_versions.items():
+            _assert_version(path, expected, "verify")
+        save_manifest(folder, manifest, expected_fingerprint=manifest_fingerprint)
     except Exception as original_exc:
-        rollback_errors = []
-        for path, backup in backups:
-            if backup.exists():
-                try:
-                    shutil.copy2(backup, path)
-                except Exception as rollback_exc:
-                    rollback_errors.append({
-                        "operation": "restore_spm",
-                        "path": str(path),
-                        "error": (
-                            f"{type(rollback_exc).__name__}: {rollback_exc}"
-                        ),
-                    })
-        if manifest_write_attempted:
-            if manifest_existed and manifest_backup.is_file():
-                try:
-                    shutil.copy2(manifest_backup, manifest_path)
-                except Exception as rollback_exc:
-                    rollback_errors.append({
-                        "operation": "restore_manifest",
-                        "path": str(manifest_path),
-                        "error": (
-                            f"{type(rollback_exc).__name__}: {rollback_exc}"
-                        ),
-                    })
-            elif not manifest_existed:
-                try:
-                    manifest_path.unlink(missing_ok=True)
-                except Exception as rollback_exc:
-                    rollback_errors.append({
-                        "operation": "remove_new_manifest",
-                        "path": str(manifest_path),
-                        "error": (
-                            f"{type(rollback_exc).__name__}: {rollback_exc}"
-                        ),
-                    })
-        if rollback_errors:
-            raise TransactionRollbackError(
-                original_exc,
-                rollback_errors,
-            ) from original_exc
+        writes.rollback(original_exc)
         raise
-    return {
+    return _report_committed({
         "status": "applied",
+        "manifest_publication": publication(),
         "changed_files": [str(path) for path, _text, _compressed in patches],
         "backup_dir": str(backup_dir),
         "plans": plans,
         "master_hash": master_hash,
         "scale_skipped": scale_skipped,
-    }
+    }, progress_callback, "관계 정보 저장 완료")
 
 
 def inspect_file(path: Path) -> dict:

@@ -1270,6 +1270,50 @@ def _cluster_output_uid_map(cluster_node):
             if name and uid and names[name] == pins[uid] == outputs[uid] == 1}
 
 
+def _authored_output_cluster_pins(record, producers, cluster_uid):
+    """Trace a valid authored branch to its Cluster pins. None denotes a broken or ambiguous edge."""
+    if len(record["bridges"]) != 1 or record["bridges"][0]["connection"] is None:
+        return None
+    pending = [(record["bridges"][0]["connection"], False)]
+    active = set()
+    visited = set()
+    pins = set()
+    while pending:
+        edge, finished = pending.pop()
+        ref = _single_value(edge, "connRef")
+        if finished:
+            active.remove(ref)
+            visited.add(ref)
+            continue
+        node = producers.get(ref)
+        outputs = _output_pins(node)
+        pin = _single_value(edge, "connRefOutput")
+        if edge.find("connRefOutput") is None and len(outputs) == 1:
+            pin = outputs[0]
+        if not pin or outputs.count(pin) != 1 or ref in active:
+            return None
+        if ref == cluster_uid:
+            pins.add(pin)
+            continue
+        if ref in visited:
+            continue
+        implementation = _node_implementation(node)
+        if implementation is None or implementation.tag == "compOutputBridge":
+            return None
+        edges = node.findall("connections/connection")
+        # For an opaque multi-input/multi-output node the SBS call site alone
+        # cannot tell which inputs contribute to a particular output.
+        if len(edges) > 1 and len(outputs) > 1:
+            return None
+        names = [_single_value(parent, "identifier") for parent in edges]
+        if not all(names) or len(set(names)) != len(names):
+            return None
+        active.add(ref)
+        pending.append((edge, True))
+        pending.extend((parent, False) for parent in edges)
+    return pins
+
+
 def _has_legacy_packed_outputs(graph, records, cluster_uid, cluster_pins, routed):
     """Recognize raw color/Extra with their numbered, Cluster-owned counterparts."""
     by_name = {record["identifier"].lower(): record for record in records}
@@ -1322,21 +1366,30 @@ def _graph_cluster_normalization_state(graph):
     inputs_are_direct_bitmaps = False
     has_nonbitmap_inputs = False
     standard_outputs_through_cluster = {name: False for name in CLUSTER_GRAPH_OUTPUTS}
+    authored_outputs = set()
+    independent_outputs = set()
     present_standard_outputs_through_cluster = False
     legacy_packed_outputs = False
     if len(clusters) == 1:
         cluster = clusters[0]
         cluster_uid = _node_uid(cluster)
         cluster_pins = _cluster_output_uid_map(cluster)
-        unique_cluster_uid = cluster_uid and sum(
-            _node_uid(node) == cluster_uid for node in graph.findall("compNodes/compNode")) == 1
+        producers = _producers_by_uid(graph)
+        unique_cluster_uid = bool(cluster_uid) and producers.get(cluster_uid) is cluster
         for identifier in CLUSTER_GRAPH_OUTPUTS:
             record = by_identifier.get(_semantic_key(identifier))
             expected = cluster_pins.get(_semantic_key(identifier))
-            standard_outputs_through_cluster[identifier] = bool(
-                unique_outputs and unique_cluster_uid and record and expected
-                and record["conn_ref"] == cluster_uid and record["conn_ref_output"] == expected
-            )
+            if unique_outputs and unique_cluster_uid and record and expected:
+                if (record["conn_ref"], record["conn_ref_output"]) == (cluster_uid, expected):
+                    standard_outputs_through_cluster[identifier] = True
+                elif record["conn_ref"] != cluster_uid:
+                    pins = _authored_output_cluster_pins(record, producers, cluster_uid)
+                    if pins is not None:
+                        if expected in pins:
+                            standard_outputs_through_cluster[identifier] = True
+                            authored_outputs.add(identifier)
+                        elif not pins:
+                            independent_outputs.add(identifier)
         present_standard_outputs_through_cluster = bool(by_identifier) and all(
             standard_outputs_through_cluster[name] for name in by_identifier)
         if unique_outputs and unique_cluster_uid and not present_standard_outputs_through_cluster:
@@ -1389,10 +1442,18 @@ def _graph_cluster_normalization_state(graph):
     canonical_output_identifiers = all(
         identifier in exact_output_identifiers for identifier in CLUSTER_GRAPH_OUTPUTS)
     fully_normalized = outputs_routed_through_cluster and canonical_output_identifiers
+    # A complete authored graph may expose an independent value, such as a
+    # bitmap Height beside a repacked Extra. Render its declared outputs in
+    # place, without interpreting the override as a new Cluster input.
+    authored_render_ready = bool(authored_outputs) and integrity["valid"] and (
+        canonical_output_identifiers and all(
+            routed or name in independent_outputs
+            for name, routed in standard_outputs_through_cluster.items()))
     return {
         "cluster_count": len(clusters),
         "fully_normalized": fully_normalized,
-        "wrapped_direct": fully_normalized and has_nonbitmap_inputs,
+        "wrapped_direct": (fully_normalized and has_nonbitmap_inputs) or authored_render_ready,
+        "authored_outputs": sorted(authored_outputs),
         "cluster_inputs_are_direct_bitmaps": inputs_are_direct_bitmaps,
         "cluster_inputs_complete": all(slot in cluster_inputs for slot in SLOT_ORDER),
         "outputs_routed_through_cluster": outputs_routed_through_cluster,
@@ -2934,7 +2995,8 @@ def _normalize_graph_in_tree(root, graph, sbs_path, normal_opengl,
         target = f"pkg:///Cluster_System_01?dependency={uid}"
         if path.get("v", "").casefold() != target.casefold():
             path.set("v", target)
-        renamed = _route_standard_cluster_outputs(graph, cluster_node, used_uids, template)
+        renamed = _route_standard_cluster_outputs(
+            graph, cluster_node, used_uids, template, preserve=set(repaired_state["authored_outputs"]))
         return graph, {
             "graph": graph_name,
             "changed": True,
@@ -3048,7 +3110,7 @@ def _normalize_graph_in_tree(root, graph, sbs_path, normal_opengl,
     }
 
 
-def _route_standard_cluster_outputs(graph, cluster_node, used_uids, template):
+def _route_standard_cluster_outputs(graph, cluster_node, used_uids, template, *, preserve=()):
     graph_name = graph.find("identifier").get("v")
     comp_nodes = graph.find("compNodes")
     graph_outputs = graph.find("graphOutputs")
@@ -3081,7 +3143,7 @@ def _route_standard_cluster_outputs(graph, cluster_node, used_uids, template):
             if not record["bridges"]:
                 raise RuntimeError(f"{graph_name}: graph output has no bridge: {identifier}")
             for bridge in record["bridges"]:
-                if (bridge["conn_ref"] == cluster_node_uid
+                if identifier in preserve or (bridge["conn_ref"] == cluster_node_uid
                         and bridge["conn_ref_output"] == cluster_output_uid):
                     continue
                 _set_output_bridge_source(bridge["node"], cluster_node_uid, cluster_output_uid)

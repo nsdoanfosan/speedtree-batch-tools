@@ -16,6 +16,7 @@ import os
 import shutil
 import sys
 import traceback
+from functools import partial
 from pathlib import Path
 from time import perf_counter
 
@@ -106,6 +107,7 @@ from blender_production_file import (
 from speedtree_native_receipt import (
     NativeReceiptError,
     load_native_export_receipt,
+    validate_exported_native_bundle,
 )
 
 
@@ -1562,29 +1564,29 @@ def main():
                 collision_hook,
             )
         if speedtree_export is None:
-            export_kwargs = {
-                "timeout_seconds": args.speedtree_export_timeout,
-                "allow_verification_fallback": False,
-            }
-            speedtree_export = run_selected_speedtree_export(
-                str(speedtree_spm),
+            export_kwargs = dict(
                 speedtree_exe_path=export_settings["speedtree_exe_path"],
-                export_options_path=export_settings[
-                    "speedtree_export_options_path"
-                ],
-                fbx_export_options_path=export_settings[
-                    "speedtree_fbx_export_options_path"
-                ],
-                xml_export_options_path=export_settings[
-                    "speedtree_xml_export_options_path"
-                ],
+                export_options_path=export_settings["speedtree_export_options_path"],
+                fbx_export_options_path=export_settings["speedtree_fbx_export_options_path"],
+                xml_export_options_path=export_settings["speedtree_xml_export_options_path"],
                 output_root=export_settings["speedtree_output_root"],
                 name_stem=speedtree_spm.stem,
                 export_fbx=export_settings["speedtree_export_fbx"],
                 export_xml=export_settings["speedtree_export_xml"],
-                force_reexport=args.force_native_export,
-                **export_kwargs,
+                timeout_seconds=args.speedtree_export_timeout,
+                allow_verification_fallback=False,
             )
+            speedtree_export = run_selected_speedtree_export(
+                str(speedtree_spm), force_reexport=args.force_native_export, **export_kwargs,
+            )
+            regenerate = None
+            if not args.force_native_export:
+                regenerate = partial(
+                    run_selected_speedtree_export, str(speedtree_spm), force_reexport=True, **export_kwargs,
+                )
+            speedtree_export = validate_exported_native_bundle(
+                speedtree_export, source_spm=speedtree_spm, regenerate=regenerate,
+            )[0]
             report["speedtree_export_source"] = (
                 "forced_export_helper"
                 if args.fresh_verification_only_export
