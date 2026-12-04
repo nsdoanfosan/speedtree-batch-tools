@@ -49,7 +49,7 @@ from speedtree_export_options_contract import (  # noqa: E402
     require_texture_skip_writing,
 )
 from speedtree_native_receipt import (  # noqa: E402
-    load_native_export_receipt,
+    validate_exported_native_bundle,
 )
 from pcg_st9_texture_batch.pcg_texture_audit import (  # noqa: E402
     _unsafe_provisional_source,
@@ -912,7 +912,7 @@ def augment_texture_readiness_contract(
     return readiness
 
 
-def run_export(args, speedtree_cli, policy_report=None):
+def run_export(args, speedtree_cli, policy_report=None, *, force_reexport=False):
     spm = Path(args.spm)
     fbx_target = spm.parent / "fbx" / f"{spm.stem}.fbx"
     xml_target = spm.parent / "xml" / f"{spm.stem}.xml"
@@ -981,6 +981,9 @@ def run_export(args, speedtree_cli, policy_report=None):
     os.environ[timeout_environment_name] = str(
         max(1, int(getattr(args, "native_process_timeout", 180))) * 1000
     )
+    recovery_options = {}
+    if force_reexport:
+        recovery_options.update(force_reexport=True, allow_verification_fallback=False)
     try:
         return export_transaction(
             exe=Path(args.speedtree_exe),
@@ -992,6 +995,7 @@ def run_export(args, speedtree_cli, policy_report=None):
             timeout_seconds=max(1, int(args.timeout)),
             native_receipt=native_receipt_target,
             policy_report=policy_report,
+            **recovery_options,
         )
     finally:
         if previous_timeout is None:
@@ -1503,18 +1507,20 @@ def main():
                 speedtree_cli,
                 policy_report=export_policy_report,
             )
-            report.update(export_policy_report)
             if (
                 isinstance(export_bundle, dict)
                 and isinstance(export_bundle.get("fbx"), dict)
                 and isinstance(export_bundle.get("xml"), dict)
             ):
+                export_bundle, native_receipt = validate_exported_native_bundle(
+                    export_bundle,
+                    source_spm=speedtree_spm,
+                    regenerate=lambda: run_export(
+                        args, speedtree_cli, policy_report=export_policy_report, force_reexport=True,
+                    ),
+                )
                 report["speedtree_export"] = export_bundle["fbx"]
                 report["speedtree_xml_export"] = export_bundle["xml"]
-                native_receipt = load_native_export_receipt(
-                    export_bundle["fbx"].get("native_receipt"),
-                    source_spm=speedtree_spm,
-                )
                 report["speedtree_native_receipt"] = {
                     "status": "ready",
                     "path": native_receipt["receipt_path"],
@@ -1545,6 +1551,7 @@ def main():
                 # return the historical single-FBX row. The real run_export
                 # above requires the exact two-target native bundle.
                 report["speedtree_export"] = export_bundle
+            report.update(export_policy_report)
             emit_progress_marker(
                 MATERIAL_PREFLIGHT_EXPORT_DONE_MARKER,
                 spm=canonical_spm.name,

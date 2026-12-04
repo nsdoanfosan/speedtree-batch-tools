@@ -31,6 +31,7 @@ from speedtree_native_receipt import (  # noqa: E402
     load_native_export_receipt,
     native_position_to_blender_world,
     native_tangent_to_blender_world,
+    validate_exported_native_bundle,
     validate_native_root_mappings,
 )
 
@@ -232,6 +233,62 @@ class NativeSpeedTreeReceiptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             spm, path = self._write(Path(temporary), **fields)
             return load_native_export_receipt(path, source_spm=spm)
+
+    def test_cached_receipt_is_regenerated_once_from_the_same_spm_then_reused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            spm, path = self._write(Path(temporary))
+            source = spm.read_bytes()
+            healthy = path.read_bytes()
+            for assembly_shape in (False, True):
+                with self.subTest(assembly_shape=assembly_shape):
+                    bad = json.loads(healthy)
+                    bad["bones"][0]["id"] = 7.5
+                    path.write_text(json.dumps(bad), encoding="utf-8")
+
+                    def bundle(cached):
+                        exports = {
+                            "fbx": {"native_receipt": str(path), "cache_hit": cached},
+                            "xml": {"cache_hit": cached},
+                        }
+                        return {"exports": exports} if assembly_shape else exports
+
+                    def regenerate():
+                        path.write_bytes(healthy)
+                        return bundle(False)
+
+                    export = mock.Mock(side_effect=regenerate)
+                    result, receipt = validate_exported_native_bundle(
+                        bundle(True), source_spm=spm, regenerate=export,
+                    )
+                    self.assertEqual(receipt["bones"][0]["id"], 7)
+                    fbx = result.get("exports", result)["fbx"]
+                    self.assertIn("rejected_cache_reason", fbx["native_receipt_cache_recovery"])
+                    result, _ = validate_exported_native_bundle(
+                        bundle(True), source_spm=spm, regenerate=export,
+                    )
+                    self.assertTrue(result.get("exports", result)["fbx"]["cache_hit"])
+                    export.assert_called_once_with()
+                    self.assertEqual(spm.read_bytes(), source)
+
+    def test_native_regeneration_never_retries_or_accepts_a_bad_fresh_result(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            spm, path = self._write(Path(temporary))
+            payload = json.loads(path.read_bytes())
+            payload["bones"][0]["parent_id"] = 99
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            cached = {"fbx": {"native_receipt": str(path), "cache_hit": True}, "xml": {"cache_hit": True}}
+            fresh = {"fbx": {"native_receipt": str(path), "cache_hit": False}, "xml": {"cache_hit": False}}
+            export = mock.Mock(return_value=fresh)
+            with self.assertRaisesRegex(NativeReceiptError, "parent ID is missing"):
+                validate_exported_native_bundle(cached, source_spm=spm, regenerate=export)
+            with self.assertRaisesRegex(NativeReceiptError, "parent ID is missing"):
+                validate_exported_native_bundle(fresh, source_spm=spm, regenerate=export)
+            export.assert_called_once_with()
+            for regenerated in (cached, {"fbx": fresh["fbx"]}):
+                with self.subTest(regenerated=regenerated), self.assertRaisesRegex(NativeReceiptError, "fresh"):
+                    validate_exported_native_bundle(
+                        cached, source_spm=spm, regenerate=lambda: regenerated,
+                    )
 
     def test_loads_current_native_runtime_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
