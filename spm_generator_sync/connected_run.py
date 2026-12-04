@@ -1235,6 +1235,18 @@ def execute_with_bounded_publish_retry(
     attempts = []
     maximum_attempts = 1 + len(tuple(delays))
     emit = on_attempt_event or (lambda _event: None)
+
+    def lost_during_action(attempt_number, error=None):
+        reason = ("[connected_retry_ownership_lost] 실행 중 공유 대기열 소유권이 변경되었습니다. "
+                  "파일이 이미 저장됐을 수 있습니다. 현재 결과로 새 계획을 실행하세요.")
+        classification = {"category": "stale_or_superseded_evidence", "automatic_retry": False,
+                          "retryable": False, "mapping": {"kind": "fresh_plan_required"}}
+        entry = {"attempt": attempt_number, "reason": reason, "classification": classification}
+        if error is not None:
+            entry["action_error"] = str(error)
+        attempts.append(entry)
+        return {"ok": False, "reason": reason, "classification": classification, "attempts": attempts,
+                "retry_exhausted": False, "ownership_lost": True, "publication_uncertain": True}
     if baseline is not None and not has_stable_digest(baseline):
         reason = (
             "[connected_retry_dependency_unstable] dependency content "
@@ -1360,6 +1372,8 @@ def execute_with_bounded_publish_retry(
         except cancel_exception_type:
             raise
         except Exception as exc:  # unit isolation intentionally captures all
+            if not ownership_is_current():
+                return lost_during_action(attempt_number, exc)
             reason = str(exc)
             classification = classify_failure(exc)
             attempt = {
@@ -1419,6 +1433,8 @@ def execute_with_bounded_publish_retry(
             attempt["next_delay_seconds"] = delay
             sleep(delay)
             continue
+        if not ownership_is_current():
+            return lost_during_action(attempt_number)
         return {
             "ok": True,
             "result": result,

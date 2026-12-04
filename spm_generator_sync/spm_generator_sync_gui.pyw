@@ -3158,7 +3158,7 @@ class App:
                     )
                     unavailable.append(unit)
                     if attempt.get("ownership_lost"):
-                        forced_status = "failed"
+                        forced_status = "stale" if attempt.get("publication_uncertain") else "failed"
                 payload["summary"] = summarize_unit_results(
                     payload["unit_results"]
                 )
@@ -3616,7 +3616,7 @@ class App:
                     )
                     unavailable.append(unit)
                     if attempt.get("ownership_lost"):
-                        forced_status = "failed"
+                        forced_status = "stale" if attempt.get("publication_uncertain") else "failed"
 
                 # A Cluster retry may share generated artifacts with a unit
                 # that already succeeded. Rescan after every attempted

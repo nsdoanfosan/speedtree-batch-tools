@@ -201,7 +201,7 @@ class ConnectedRunContractTests(unittest.TestCase):
 
         self.assertTrue(outcome["ok"])
         self.assertEqual(actions, [1, 2])
-        self.assertEqual(owners, [True, True, True, True, True, True])
+        self.assertEqual(owners, [True] * 8)  # Four ownership boundaries per attempt.
         self.assertEqual(
             [event["event"] for event in events],
             ["attempt_started", "attempt_failed", "attempt_started"],
@@ -276,7 +276,7 @@ class ConnectedRunContractTests(unittest.TestCase):
 
     def test_lease_loss_during_backoff_prevents_the_next_attempt(self):
         attempts = []
-        owners = iter((True, True, True, False))
+        owner = {"current": True}
 
         def action():
             attempts.append(1)
@@ -285,13 +285,36 @@ class ConnectedRunContractTests(unittest.TestCase):
         outcome = execute_with_bounded_publish_retry(
             action,
             capture_identity=lambda: {"digest": "same", "stable": True},
-            ownership_is_current=lambda: next(owners),
-            sleep=lambda _delay: None,
+            ownership_is_current=lambda: owner["current"],
+            sleep=lambda _delay: owner.update(current=False),
         )
 
         self.assertFalse(outcome["ok"])
         self.assertEqual(attempts, [1])
         self.assertIn("ownership_lost", outcome["reason"])
+
+    def test_lease_loss_after_an_actual_write_requires_fresh_plan_without_republishing(self):
+        for raises_error in (False, True):
+            with self.subTest(raises_error=raises_error), tempfile.TemporaryDirectory() as tmp:
+                published = Path(tmp) / "output"
+                owner = {"current": True}
+                def action():
+                    published.write_bytes(b"saved")
+                    owner["current"] = False
+                    if raises_error:
+                        raise retryable_publish_error()
+                    return {"status": "applied"}
+
+                outcome = execute_with_bounded_publish_retry(
+                    action, capture_identity=lambda: {"digest": "same", "stable": True},
+                    ownership_is_current=lambda: owner["current"], sleep=lambda _: self.fail("unexpected retry")
+                )
+                self.assertEqual(published.read_bytes(), b"saved")
+                self.assertFalse(outcome["ok"])
+                self.assertTrue(outcome["ownership_lost"])
+                self.assertTrue(outcome["publication_uncertain"])
+                self.assertEqual(len(outcome["attempts"]), 1)
+                self.assertEqual(outcome["classification"]["mapping"]["kind"], "fresh_plan_required")
 
     def test_lease_loss_during_identity_capture_blocks_mutation(self):
         attempts = []
