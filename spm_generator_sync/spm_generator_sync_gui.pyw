@@ -2760,6 +2760,7 @@ class App:
         generator = summary["generator"]
         cluster = summary["cluster"]
         failure_count = int(summary.get("failures") or 0)
+        pending_count = sum(int(stage.get("pending") or 0) for stage in (generator, cluster))
         status = str(result.get("status") or "failed").casefold()
         status_label = {
             "ok": "완료",
@@ -2783,7 +2784,7 @@ class App:
             f"상태: {status_label}\n"
             f"Generator Sync 성공: {generator['succeeded']}/{generator['total']} 그룹\n"
             f"Cluster 갱신 성공: {cluster['succeeded']}/{cluster['total']} 관계\n"
-            f"실패: {failure_count}개 · 미실행: {generator['pending'] + cluster['pending']}개\n\n"
+            f"실패: {failure_count}개 · 미실행: {pending_count}개\n\n"
             f"보고서: {report_path}"
         )
         if result.get("retry_invalidated"):
