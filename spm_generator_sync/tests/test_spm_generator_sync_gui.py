@@ -1164,6 +1164,7 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
                     expected_identity["digest"],
                     current["digest"],
                 ))
+                before_sha = GUI.hashlib.sha256(manifest.read_bytes()).hexdigest()
                 if len(execution_digests) == 1:
                     manifest.write_text("after first group", encoding="utf-8")
                 return {
@@ -1172,6 +1173,11 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
                         "status": "up_to_date",
                         "changed_files": [],
                         "master_hash": "a" * 64,
+                        "manifest_publication": {
+                            "path": str(manifest), "master": unit["selector"]["master"],
+                            "followers": unit["selector"]["followers"], "before_sha256": before_sha,
+                            "after_sha256": GUI.hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                        },
                         "scale_skipped": [],
                     },
                     "attempts": [],

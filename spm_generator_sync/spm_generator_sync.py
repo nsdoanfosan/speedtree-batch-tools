@@ -3141,15 +3141,17 @@ def _assert_manifest_unchanged(
         )
 
 
+def _manifest_bytes(manifest: dict) -> bytes:
+    # Preserve the native newlines previously produced by Path.write_text.
+    return (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").replace("\n", os.linesep).encode("utf-8")
+
+
 def save_manifest(folder: Path, manifest: dict) -> Path:
     folder = Path(folder)
     path = folder / MANIFEST_NAME
     temporary = folder / f".{MANIFEST_NAME}.{uuid.uuid4().hex}.tmp"
     try:
-        temporary.write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        temporary.write_bytes(_manifest_bytes(manifest))
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -3926,6 +3928,19 @@ def apply_group_transaction(
     master_hash = prepared["master_hash"]
     plans = prepared["plans"]
     manifest_fingerprint = prepared["manifest_fingerprint"]
+    requested_followers = sorted(selected, key=str.casefold)
+
+    def publication():
+        # Hash the producer's intended bytes, never a later read that could
+        # accidentally attest a concurrent writer's replacement.
+        return {
+            "path": str((folder / MANIFEST_NAME).absolute()),
+            "before_sha256": manifest_fingerprint,
+            "after_sha256": hashlib.sha256(_manifest_bytes(manifest)).hexdigest(),
+            "master": master_name,
+            "followers": requested_followers,
+            "updated_followers": sorted(selected, key=str.casefold),
+        }
 
     # Every patch below is built from the bytes just read, so remember them and
     # re-check right before the write.
@@ -4018,6 +4033,7 @@ def apply_group_transaction(
             progress_callback("이미 최신 · 관계 정보 확인 완료", 100)
         return {
             "status": "up_to_date", "changed_files": [], "backup_dir": None,
+            "manifest_publication": publication(),
             "plans": plans, "master_hash": master_hash,
             "scale_skipped": scale_skipped,
         }
@@ -4181,6 +4197,7 @@ def apply_group_transaction(
         raise
     return {
         "status": "applied",
+        "manifest_publication": publication(),
         "changed_files": [str(path) for path, _text, _compressed in patches],
         "backup_dir": str(backup_dir),
         "plans": plans,

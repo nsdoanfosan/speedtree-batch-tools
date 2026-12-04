@@ -1018,6 +1018,8 @@ def rebase_authorized_dependency_identities(
     pending_units: Iterable[Mapping[str, Any]],
     expected_identities: Mapping[str, Mapping[str, Any]],
     settings: Optional[Mapping[str, Any]] = None,
+    *,
+    manifest_publication=None,
 ) -> dict[str, dict]:
     """Refresh pending baselines changed only by a successful predecessor."""
 
@@ -1053,6 +1055,11 @@ def rebase_authorized_dependency_identities(
         changes = _identity_rebase_changes(expected, current, writes)
         if not changes:
             continue
+        if completed_unit["stage"] == "generator_sync":
+            manifest = Path(completed_unit["selector"]["folder"]) / "spm_generator_sync.json"
+            if any(_path_key(change["path"]) == _path_key(manifest) for change in changes):
+                if not _published_manifest_matches(expected, current, completed_unit, manifest_publication):
+                    continue
         updates[unit_id] = {
             "authorized_by_unit_id": completed_unit["unit_id"],
             "previous_digest": expected.get("digest"),
@@ -1549,6 +1556,65 @@ def can_resume_report(payload: Mapping[str, Any]) -> bool:
     )
 
 
+def _input_at(identity, path):
+    key = _path_key(path)
+    return next((entry for entry in identity.get("inputs", ()) if _path_key(entry["path"]) == key), {})
+
+
+def _manifest_owners(path):
+    raw = path.read_bytes()
+    owners = {}
+    data = json.loads(raw.decode("utf-8"))
+    for group in data["groups"]:
+        name = group["master"]
+        owners.setdefault(name.casefold(), []).append(("master", name))
+        for row in group.get("followers", ()):
+            owners.setdefault(row["file"].casefold(), []).append(("follower", name))
+    for name in data.get("independent", ()):
+        owners.setdefault(name.casefold(), []).append(("independent", None))
+    return hashlib.sha256(raw).hexdigest(), owners
+
+
+def _separate_manifest_groups(left, right, resources, identities, manifest_cache, verified_units):
+    """Prove the only shared file describes two independently owned SPM sets."""
+    if left["stage"] != "generator_sync" or right["stage"] != "generator_sync":
+        return False
+    a, b = left["selector"], right["selector"]
+    manifest = Path(a["folder"]) / "spm_generator_sync.json"
+    if _path_key(a["folder"]) != _path_key(b["folder"]) or [_path_key(p) for p in resources] != [_path_key(manifest)]:
+        return False
+    try:
+        if manifest not in manifest_cache:
+            manifest_cache[manifest] = _manifest_owners(manifest)
+        digest, owners = manifest_cache[manifest]
+        for unit in (left, right):
+            if unit["unit_id"] in verified_units:
+                continue
+            selector = unit["selector"]
+            master = selector["master"]
+            identity = identities[unit["unit_id"]]
+            record = _input_at(identity, manifest)
+            if record.get("sha256") != digest or record.get("symlink") or record.get("reparse_point"):
+                return False
+            names = (master, *selector["followers"])
+            if len({name.casefold() for name in names}) != len(names):
+                return False
+            for name in names:
+                if not name or Path(name).name != name or owners.get(name.casefold()) != [
+                    ("master" if name == master else "follower", master)
+                ]:
+                    return False
+                path = Path(selector["folder"]) / name
+                file = _input_at(identity, path)
+                if (file.get("kind") != "file" or file.get("symlink") or file.get("reparse_point")
+                        or path.stat().st_nlink != 1):
+                    return False
+            verified_units.add(unit["unit_id"])
+        return a["master"].casefold() != b["master"].casefold()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def validate_failed_retry_plan(
     report_payload: Mapping[str, Any],
     current_units: Iterable[Mapping[str, Any]],
@@ -1626,9 +1692,18 @@ def validate_failed_retry_plan(
     }
     failed_ids = {entry["unit_id"] for entry in failed}
     ineligible = {}
+    manifest_peers = {}
+    manifest_cache = {}
+    verified_units = set()
     for edge in overlap_edges:
         left = edge["left_unit_id"]
         right = edge["right_unit_id"]
+        if right in failed_ids and left in succeeded_ids | failed_ids and _separate_manifest_groups(
+            current_by_id[left], current_by_id[right], edge["resources"], current_identities,
+            manifest_cache, verified_units,
+        ):
+            manifest_peers.setdefault(right, []).append(left)
+            continue
         if left in failed_ids and right in succeeded_ids:
             ineligible.setdefault(left, []).append(copy.deepcopy(edge))
         if right in failed_ids and left in succeeded_ids:
@@ -1656,6 +1731,7 @@ def validate_failed_retry_plan(
             if entry["unit_id"] not in ineligible
         ],
         "ineligible_overlaps": ineligible,
+        "manifest_peers": manifest_peers,
         "overlap_graph": overlap_edges,
         "source_unit_results": copy.deepcopy(report_units),
         "current_identities": current_identities,
@@ -1668,6 +1744,10 @@ def validate_preserved_unit_identities(
     protected_identities: Mapping[str, Mapping[str, Any]],
     settings: Optional[Mapping[str, Any]] = None,
     capture_unit_ids: Iterable[str] = (),
+    *,
+    manifest_writer=None,
+    manifest_peers=(),
+    manifest_publication=None,
 ) -> dict[str, dict]:
     """Fail closed when one retry mutates an already-successful unit.
 
@@ -1706,10 +1786,36 @@ def validate_preserved_unit_identities(
         elif current.get("stable") is not True:
             reasons.append(f"protected successful unit became unstable: {unit_id}")
         elif current.get("digest") != expected.get("digest"):
-            reasons.append(f"protected successful unit changed: {unit_id}")
+            if unit_id not in manifest_peers or not _matches_manifest_publication(
+                expected, current, manifest_writer, manifest_publication
+            ):
+                reasons.append(f"protected successful unit changed: {unit_id}")
     if reasons:
         raise RetryPlanInvalid(reasons)
     return identities
+
+
+def _matches_manifest_publication(expected, current, writer, publication):
+    if not _published_manifest_matches(expected, current, writer, publication):
+        return False
+    approved = [{"kind": "file", "path": publication["path"]}]
+    return _identity_rebase_changes(expected, current, approved) == approved
+
+
+def _published_manifest_matches(expected, current, writer, publication):
+    if not writer or not isinstance(publication, Mapping):
+        return False
+    selector = writer["selector"]
+    path = Path(selector["folder"]) / "spm_generator_sync.json"
+    if (publication.get("path") != str(path) or publication.get("master") != selector["master"]
+            or publication.get("followers") != selector["followers"]):
+        return False
+    before, after = _input_at(expected, path), _input_at(current, path)
+    if (not before.get("sha256") or not after.get("sha256") or after.get("symlink")
+            or after.get("reparse_point") or before["sha256"] != publication.get("before_sha256")
+            or after["sha256"] != publication.get("after_sha256")):
+        return False
+    return True
 
 
 def report_file_identity(path: str | Path) -> dict:
