@@ -1,7 +1,8 @@
 """Render every texture set used by current SK SPMs, then normalize the SPMs.
 
-The operation is resumable: a complete six-map T_ set is skipped on the next
-run.  No SPM is modified unless every required render succeeds.
+The next run reuses complete, current six-map T_ sets. For graphs with authored
+post-processing, it renders the graph when the saved inputs or outputs cannot
+be verified. SPM normalization follows the successful texture renders.
 """
 from __future__ import annotations
 

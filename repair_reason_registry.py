@@ -1669,6 +1669,12 @@ _REASON_SEEDS: dict[str, ReasonRow] = {
     "current_source_newer_than_outputs": ReasonRow(
         REPAIRABLE, "pcg_st9_texture_batch/pcg_texture_gui.pyw", "pcg_texture",
     ),
+    "authored_graph_render_required": ReasonRow(
+        REPAIRABLE, "pcg_st9_texture_batch/pcg_texture_gui.pyw", "pcg_texture",
+    ),
+    "authored_graph_render_verified": ReasonRow(
+        INFORMATIONAL, "pcg_st9_texture_batch/pcg_texture_gui.pyw", "pcg_texture",
+    ),
     "current_success": ReasonRow(
         INFORMATIONAL, "sk_batch/sk_batch_gui.pyw", "durable_status",
     ),
