@@ -1615,6 +1615,30 @@ def _separate_manifest_groups(left, right, resources, identities, manifest_cache
         return False
 
 
+def independent_successors_after_unchanged_failure(unit, successors, identities, settings, attempt, owner_check):
+    """Discharge only a shared manifest when the failed transaction left its sealed inputs intact."""
+    if (unit["stage"] != "generator_sync" or attempt.get("ownership_lost")
+            or attempt.get("classification", {}).get("mapping", {}).get("kind") == "rollback_integrity_failure"
+            or not callable(owner_check) or not owner_check()):
+        return []
+    peers = [peer for peer in successors if peer["stage"] == "generator_sync"
+             and _path_key(peer["selector"]["folder"]) == _path_key(unit["selector"]["folder"])]
+    if not peers:
+        return []
+    expected = identities[unit["unit_id"]]
+    actual = dependency_identity(unit, settings, refresh_execution_identity=True)
+    if not actual["stable"] or not expected["stable"] or expected["digest"] != actual["digest"]:
+        return []
+    allowed = []
+    manifests, verified = {}, set()
+    for peer in peers:
+        overlaps = _overlapping_resources(unit["resource_sets"], peer["resource_sets"])
+        resources = _unique_paths(resource["path"] for pair in overlaps for resource in pair)
+        if _separate_manifest_groups(unit, peer, resources, identities, manifests, verified):
+            allowed.append(peer["unit_id"])
+    return allowed if owner_check() else []
+
+
 def validate_failed_retry_plan(
     report_payload: Mapping[str, Any],
     current_units: Iterable[Mapping[str, Any]],
@@ -1698,11 +1722,12 @@ def validate_failed_retry_plan(
     for edge in overlap_edges:
         left = edge["left_unit_id"]
         right = edge["right_unit_id"]
-        if right in failed_ids and left in succeeded_ids | failed_ids and _separate_manifest_groups(
+        writer, peer = (right, left) if right in failed_ids else (left, right)
+        if writer in failed_ids and peer in succeeded_ids | failed_ids and _separate_manifest_groups(
             current_by_id[left], current_by_id[right], edge["resources"], current_identities,
             manifest_cache, verified_units,
         ):
-            manifest_peers.setdefault(right, []).append(left)
+            manifest_peers.setdefault(writer, []).append(peer)
             continue
         if left in failed_ids and right in succeeded_ids:
             ineligible.setdefault(left, []).append(copy.deepcopy(edge))
@@ -1748,6 +1773,7 @@ def validate_preserved_unit_identities(
     manifest_writer=None,
     manifest_peers=(),
     manifest_publication=None,
+    protected_outcome="successful",
 ) -> dict[str, dict]:
     """Fail closed when one retry mutates an already-successful unit.
 
@@ -1778,18 +1804,18 @@ def validate_preserved_unit_identities(
     )
     for unit_id, expected in protected_identities.items():
         if unit_id not in current_by_id:
-            reasons.append(f"protected successful unit disappeared: {unit_id}")
+            reasons.append(f"protected {protected_outcome} unit disappeared: {unit_id}")
             continue
         current = identities[unit_id]
         if not isinstance(expected, Mapping) or expected.get("stable") is not True:
-            reasons.append(f"protected successful unit has unstable evidence: {unit_id}")
+            reasons.append(f"protected {protected_outcome} unit has unstable evidence: {unit_id}")
         elif current.get("stable") is not True:
-            reasons.append(f"protected successful unit became unstable: {unit_id}")
+            reasons.append(f"protected {protected_outcome} unit became unstable: {unit_id}")
         elif current.get("digest") != expected.get("digest"):
             if unit_id not in manifest_peers or not _matches_manifest_publication(
                 expected, current, manifest_writer, manifest_publication
             ):
-                reasons.append(f"protected successful unit changed: {unit_id}")
+                reasons.append(f"protected {protected_outcome} unit changed: {unit_id}")
     if reasons:
         raise RetryPlanInvalid(reasons)
     return identities

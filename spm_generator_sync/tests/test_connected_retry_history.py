@@ -198,7 +198,13 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
     def test_foreign_manifest_edit_invalidates_resume_and_fresh_connect_uses_live_groups(self):
         self.check_group_retry("second_01.spm", foreign_edit=True)
 
-    def check_group_retry(self, failure_master, foreign_edit=False):
+    def test_verified_first_failure_allows_independent_sibling_and_retries_only_original(self):
+        self.check_group_retry("first_01.spm", verify_owner=True)
+
+    def test_rolled_back_spm_allows_independent_sibling_without_reapplying_it(self):
+        self.check_group_retry("first_01.spm", verify_owner=True, rollback=True)
+
+    def check_group_retry(self, failure_master, foreign_edit=False, verify_owner=False, rollback=False):
         from test_spm_generator_sync import make_master, make_target, write_spm
 
         app = self.app
@@ -229,10 +235,16 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
         app.connected_board_scope = mock.Mock(return_value=scope)
         original_transaction = GUI.engine.apply_group_transaction
         attempted = []
+        seen_before_rollback = []
 
         def transaction(folder, master, *args, **kwargs):
             attempted.append(master)
             if master == failure_master and attempted.count(master) == 1:
+                if rollback:
+                    def post_write_verify(path):
+                        seen_before_rollback.append(path.read_bytes())
+                        raise RuntimeError("fixture rejects saved target")
+                    return original_transaction(folder, master, *args, verify_callback=post_write_verify, **kwargs)
                 raise PermissionError("fixture holds first transaction")
             result = original_transaction(folder, master, *args, **kwargs)
             if foreign_edit and master == failure_master and attempted.count(master) == 2:
@@ -246,6 +258,8 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
 
         report.queue_identity = {"mode": "shared", "owner_id": "gui-window",
                                  "sequence": 1, "job_id": "job-1"}
+        if verify_owner:
+            report.ownership_is_current = lambda: True
         before = [p.read_bytes() for p in targets]
         with mock.patch.object(GUI.messagebox, "askyesno", return_value=True), \
                 mock.patch.object(GUI.engine, "apply_group_transaction", side_effect=transaction), \
@@ -253,23 +267,35 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
             app.apply_connected_board()
             first = app._start_job.call_args.args[1](report)
             after = [p.read_bytes() for p in targets]
+            if rollback:
+                self.assertEqual(len(seen_before_rollback), 1)
+                self.assertNotEqual(seen_before_rollback[0], before[0])
+                self.assertEqual(after[0], before[0])
             manifest_path = targets[0].parent / GUI.engine.MANIFEST_NAME
             manifest_sha = GUI.hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-            saved_sibling = GUI.engine.find_group(GUI.engine.load_manifest(targets[0].parent), "first_01.spm")
             first_failed = failure_master == "first_01.spm"
-            self.assertEqual(attempted, ["first_01.spm", "other_01.spm"] if first_failed else
+            deferred = first_failed and not verify_owner
+            sibling_index = 1 if first_failed else 0
+            sibling = groups[sibling_index]["master"]
+            saved_sibling = GUI.engine.find_group(GUI.engine.load_manifest(targets[0].parent), sibling)
+            self.assertEqual(attempted, ["first_01.spm", "other_01.spm"] if deferred else
                              ["first_01.spm", "second_01.spm", "other_01.spm"])
             self.assertEqual(first["status"], "partial")
-            self.assertEqual([e["outcome"] for e in first["unit_results"]],
-                             ["failed", "pending", "succeeded"] if first_failed else
-                             ["succeeded", "failed", "succeeded"])
-            if first_failed:
+            expected_outcomes = ["failed", "succeeded", "succeeded"] if first_failed else ["succeeded", "failed", "succeeded"]
+            if deferred:
+                expected_outcomes[1] = "pending"
+            self.assertEqual([e["outcome"] for e in first["unit_results"]], expected_outcomes)
+            if deferred:
                 self.assertEqual(first["unit_results"][1]["result"]["blocked_by_unit_ids"],
                                  [first["unit_results"][0]["unit_id"]])
                 self.assertEqual(after[:2], before[:2])
             else:
-                self.assertNotEqual(after[0], before[0])
-                self.assertEqual(after[1], before[1])
+                self.assertNotEqual(after[sibling_index], before[sibling_index])
+                self.assertEqual(after[1 - sibling_index], before[1 - sibling_index])
+                if first_failed:
+                    self.assertEqual(first["failures"][0]["independent_successor_ids"],
+                                     [first["unit_results"][1]["unit_id"]])
+                    self.assertTrue(first["failures"][0]["unchanged_dependency_digest"])
             self.assertNotEqual(after[2], before[2])
             self.jobs.append({
                 "id": "job-1", "sequence": 1, "terminal_at": 1, "status": "failed",
@@ -297,12 +323,12 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
                 self.assertEqual(GUI.engine.find_group(manifest, "first_01.spm")["base_categories"]["Leaf"], "end")
                 return
         self.assertEqual(resumed["status"], "ok", resumed.get("retry_invalidated"))
-        if first_failed:
+        if deferred:
             self.assertEqual(attempted[2:], ["first_01.spm", "second_01.spm"])
         else:
-            self.assertEqual(attempted[3:], ["second_01.spm"])
-            self.assertEqual(targets[0].read_bytes(), after[0])
-            self.assertEqual(GUI.engine.find_group(GUI.engine.load_manifest(targets[0].parent), "first_01.spm"),
+            self.assertEqual(attempted[3:], [failure_master])
+            self.assertEqual(targets[sibling_index].read_bytes(), after[sibling_index])
+            self.assertEqual(GUI.engine.find_group(GUI.engine.load_manifest(targets[0].parent), sibling),
                              saved_sibling)
             proof = resumed["generator_sync"][0]["result"]["manifest_publication"]
             self.assertEqual(proof["before_sha256"], manifest_sha)
