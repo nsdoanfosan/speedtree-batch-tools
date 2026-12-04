@@ -784,6 +784,16 @@ def dependency_identity(
     refresh_execution_identity: bool = False,
 ) -> dict:
     relevant_settings = dict(settings or {})
+    if unit.get("stage") == "generator_sync":
+        for key in ("blender_exe", "cluster_unit_probe", "cluster_capture_resolution",
+                    "cluster_producer_identity"):
+            relevant_settings.pop(key, None)
+        if relevant_settings.get("verify_speedtree") is False:
+            relevant_settings.pop("speedtree_exe", None)
+            relevant_settings.pop("xml_ini", None)
+    elif unit.get("stage") == "cluster_refresh":
+        for key in ("verify_speedtree", "speedtree_exe", "xml_ini"):
+            relevant_settings.pop(key, None)
     production_before = None
     if refresh_execution_identity:
         production_before = production_code_identity()

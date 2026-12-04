@@ -54,6 +54,34 @@ def retryable_publish_error(message="Permission denied: registry.json.tmp"):
 
 
 class ConnectedRunContractTests(unittest.TestCase):
+    def test_stage_identity_tracks_only_tools_its_transaction_uses(self):
+        import connected_run as contract
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            exe = root / "modeler.exe"
+            exe.write_bytes(b"initial tool")
+            settings = {"verify_speedtree": False, "speedtree_exe": str(exe),
+                        "xml_ini": str(root / "profile.ini"), "blender_exe": str(root / "blender.exe")}
+            gen, cluster = connected_unit_records(
+                [{"folder": root, "master": "master.spm", "names": ["child.spm"]}],
+                [{"blend": root / "cluster.blend", "on_target_spms": [root / "child.spm"]}],
+            )
+            unchecked = contract.dependency_identity(gen, settings)
+            checked = contract.dependency_identity(gen, dict(settings, verify_speedtree=True))
+            atlas = contract.dependency_identity(cluster, settings)
+            self.assertNotIn(str(exe), [row["path"] for row in unchecked["inputs"]])
+            self.assertIn(str(exe), [row["path"] for row in checked["inputs"]])
+            exe.write_bytes(b"updated tool")
+            settings["cluster_capture_resolution"] = 512
+            self.assertEqual(unchecked["digest"], contract.dependency_identity(gen, settings)["digest"])
+            self.assertNotEqual(checked["digest"], contract.dependency_identity(
+                gen, dict(settings, verify_speedtree=True))["digest"])
+            self.assertNotEqual(atlas["digest"], contract.dependency_identity(cluster, settings)["digest"])
+            settings.pop("cluster_capture_resolution")
+            self.assertEqual(atlas["digest"], contract.dependency_identity(
+                cluster, dict(settings, verify_speedtree=True))["digest"])
+
     def test_connected_failure_is_never_reported_as_partial_success(self):
         unit_results = [
             {"stage": "generator_sync", "outcome": "succeeded"},
