@@ -1541,6 +1541,190 @@ class ConnectedRunContractTests(unittest.TestCase):
                 if not lose_owner:
                     self.assertEqual(events[-1]["conflicts"], list(Conflict.conflicts))
 
+    def test_external_manifest_reconciles_only_unchanged_owned_groups(self):
+        import connected_run as contract
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            masters = ["A.spm", "B.spm", "C.spm"]
+            children = ["fa.spm", "fb.spm", "fc.spm"]
+            groups = [{"master": master, "followers": [{"file": child, "base_map": {"leaf": "old"}}]}
+                      for master, child in zip(masters, children)]
+            path = folder / "spm_generator_sync.json"
+            original = json.dumps({"groups": groups, "version": 1}).encode()
+            path.write_bytes(original)
+            for filename in [*masters, *children]:
+                (folder / filename).write_bytes(filename.encode())
+            units = connected_unit_records([
+                {"folder": folder, "master": master, "names": [child]}
+                for master, child in zip(masters, children)
+            ], [])
+            planned = scope_dependency_identities(units, {})
+            a, b, c = (unit["unit_id"] for unit in units)
+            _fingerprint, source = contract.generator_manifest_snapshot(units[0], planned[a])
+            self.assertEqual(source, original)
+
+            def decide(updated):
+                raw = json.dumps(updated).encode()
+                path.write_bytes(raw)
+                conflict = {
+                    "path": str(path), "stage": "publish",
+                    "expected_sha256": hashlib.sha256(original).hexdigest(),
+                    "observed_sha256": hashlib.sha256(raw).hexdigest(),
+                }
+                result = contract.external_manifest_continuation(
+                    units[0], units[1:], planned, {}, {
+                        "reason_token": "sync_external_change", "conflicts": [conflict],
+                        "pre_attempt_manifest": source,
+                    }, lambda: True)
+                self.assertEqual(path.read_bytes(), raw)
+                return result
+
+            benign = json.loads(original)
+            benign.update(independent=["outside.spm"], editor_note={"keep": "exact text"})
+            benign["groups"][1]["followers"][0]["artist_note"] = {"keep": [1, 2]}
+            result = decide(benign)
+            self.assertEqual(result["withheld"], set())
+            self.assertEqual(set(result["updates"]), {b, c})
+            self.assertEqual(result["protected"]["digest"], contract.dependency_identity(units[0], {})["digest"])
+            for peer in units[1:]:
+                update = result["updates"][peer["unit_id"]]
+                self.assertEqual(update["identity"], contract.dependency_identity(peer, {}))
+                self.assertEqual(update["expected_sha256"], hashlib.sha256(original).hexdigest())
+                self.assertEqual(update["observed_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+
+            changed = json.loads(original)
+            changed["groups"][1]["followers"][0]["base_map"]["leaf"] = "new"
+            result = decide(changed)
+            self.assertEqual(result["withheld"], {b})
+            self.assertEqual(set(result["updates"]), {c})
+            self.assertEqual(result["pending_predecessors"][c], [b])
+            self.assertEqual(result["confirmed_replans"], {})
+            changed["groups"][1]["followers"][0]["base_map_confirmed"] = True
+            changed["groups"][1]["followers"][0]["last_target_hash"] = None
+            result = decide(changed)
+            self.assertEqual(set(result["confirmed_replans"]), {b})
+            current = scope_dependency_identities(units, {})
+            entries = new_unit_results(units, planned)
+            for entry, outcome in zip(entries, ("failed", "pending", "succeeded")):
+                entry.update(outcome=outcome, dependency_identity=current[entry["unit_id"]])
+            entries[1]["manifest_replan_required"] = {"confirmed_group_sha256": result["confirmed_replans"][b]}
+            retry = validate_failed_retry_plan({"schema_version": 2, "unit_results": entries}, units, {})
+            self.assertEqual([r["unit_id"] for r in retry["units"]], [a, b])
+            self.assertEqual(retry["confirmed_manifest_replans"], result["confirmed_replans"])
+
+            # Giving A another group's follower makes both ownership records
+            # ambiguous. It leaves C's independent files and mapping intact.
+            moved = json.loads(original)
+            moved["groups"][0]["followers"].append({"file": children[1]})
+            result = decide(moved)
+            self.assertEqual(result["withheld"], {a, b})
+            self.assertEqual(set(result["updates"]), {c})
+            (folder / children[0]).write_bytes(b"unrolled sync write")
+            self.assertEqual(decide(benign)["updates"], {})
+            (folder / children[0]).write_bytes(children[0].encode())
+            (folder / children[2]).write_bytes(b"third-party edit in C")
+            self.assertEqual(decide(benign)["withheld"], {c})
+
+    def test_external_manifest_holds_both_names_of_a_symlink(self):
+        import connected_run as contract
+
+        for owner in ("a", "b"):
+            with self.subTest(owner=owner), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                units = connected_unit_records([
+                    {"folder": folder, "master": f"{letter}.spm", "names": [f"{letter}2.spm"]}
+                    for letter in "abcd"
+                ], [])
+                groups = []
+                for letter in "abcd":
+                    master, child = f"{letter}.spm", f"{letter}2.spm"
+                    (folder / master).write_bytes(master.encode())
+                    if letter != owner:
+                        (folder / child).write_bytes(child.encode())
+                    groups.append({"master": master, "followers": [
+                        {"file": child, "base_map_confirmed": True, "base_map": {"leaf": "old"}}
+                    ]})
+                try:
+                    (folder / f"{owner}2.spm").symlink_to(folder / "c2.spm")
+                except OSError as exc:
+                    self.skipTest(f"filesystem symlinks unavailable: {exc}")
+                path = folder / "spm_generator_sync.json"
+                old = json.dumps({"groups": groups}).encode()
+                path.write_bytes(old)
+                identities = scope_dependency_identities(units, {})
+                groups[ord(owner) - ord("a")]["followers"][0]["base_map"]["leaf"] = "new"
+                new = json.dumps({"groups": groups}).encode()
+                path.write_bytes(new)
+                result = contract.external_manifest_continuation(
+                    units[0], units[1:], identities, {}, {
+                        "pre_attempt_manifest": old, "reason_token": "sync_external_change",
+                        "conflicts": [{"path": str(path), "stage": "publish",
+                                       "expected_sha256": hashlib.sha256(old).hexdigest(),
+                                       "observed_sha256": hashlib.sha256(new).hexdigest()}],
+                    }, lambda: True,
+                )
+                ids = {letter: unit["unit_id"] for letter, unit in zip("abcd", units)}
+                self.assertEqual(result["withheld"], {ids[owner], ids["c"]})
+                self.assertEqual(set(result["updates"]), {ids[k] for k in "bd" if k != owner})
+                self.assertFalse(result["confirmed_replans"])
+                owner_unit = units[ord(owner) - ord("a")]
+                # A previously issued manifest-only waiver must not release a
+                # write through a file alias identified at dispatch time.
+                self.assertEqual(contract.blocking_predecessors(
+                    units[2], [owner_unit], released_manifest_only=[ids[owner]]
+                ), [ids[owner]])
+                self.assertEqual(contract.blocking_predecessors(
+                    units[3], [owner_unit], released_manifest_only=[ids[owner]]
+                ), [])
+
+    def test_cross_folder_hardlink_blocks_generator_and_cluster_writers(self):
+        import connected_run as contract
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source, other = Path(tmp) / "species", Path(tmp) / "other"
+            source.mkdir()
+            other.mkdir()
+            child = source / "child.spm"
+            child.write_bytes(b"linked target")
+            alias = other / "alias.spm"
+            os.link(child, alias)
+            separate = other / "separate.spm"
+            separate.write_bytes(child.read_bytes())
+            held, linked, unrelated, cluster = connected_unit_records([
+                {"folder": source, "master": "first.spm", "names": [child.name]},
+                {"folder": other, "master": "second.spm", "names": [alias.name]},
+                {"folder": other, "master": "third.spm", "names": [separate.name]},
+            ], [{"blend": other / "cache" / "tree.blend", "on_target_spms": [alias]}])
+            for writer in (linked, cluster):
+                self.assertEqual(contract.blocking_predecessors(writer, [held]), [held["unit_id"]])
+                self.assertEqual(contract.blocking_predecessors(writer, [], retained=[held]), [held["unit_id"]])
+            self.assertEqual(contract.blocking_predecessors(unrelated, [held]), [])
+            self.assertEqual(contract.blocking_predecessors(unrelated, [], retained=[held]), [])
+            with mock.patch.object(contract, "_physical_location", side_effect=AssertionError):
+                self.assertEqual(contract.blocking_predecessors(linked, []), [])
+                contract.unit_overlap_graph([held, linked, unrelated, cluster])
+
+    def test_external_manifest_hold_lasts_only_for_the_original_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            master, child = "a.spm", "b.spm"
+            for filename in (master, child):
+                (folder / filename).write_bytes(filename.encode())
+            (folder / "spm_generator_sync.json").write_text(json.dumps({
+                "groups": [{"master": master, "followers": [{"file": child}]}]}))
+            units = connected_unit_records([{"folder": folder, "master": master, "names": [child]}], [])
+            identities = scope_dependency_identities(units, {})
+            uid = units[0]["unit_id"]
+            rows = new_unit_results(units, identities)
+            rows[0].update(outcome="pending", dependency_identity=identities[uid],
+                           manifest_replan_required={"conflict_unit_id": uid})
+            held = validate_failed_retry_plan({"schema_version": 2, "unit_results": rows}, units, {})
+            self.assertEqual(held["units"], [])
+            self.assertIn(uid, held["ineligible_overlaps"])
+            fresh = new_unit_results(units, identities)
+            self.assertNotIn("manifest_replan_required", fresh[0])
+
     def test_exact_report_identity_rejects_tampering(self):
         with tempfile.TemporaryDirectory() as temporary:
             copied = Path(temporary) / "partial.json"

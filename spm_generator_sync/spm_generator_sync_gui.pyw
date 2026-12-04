@@ -43,6 +43,8 @@ from connected_run import (
     connected_unit_records,
     dependency_identity,
     execute_with_bounded_publish_retry,
+    external_manifest_continuation,
+    generator_manifest_snapshot,
     independent_successors_after_failure,
     legacy_or_current_summary,
     load_exact_report,
@@ -2677,11 +2679,14 @@ class App:
             elif cancel_event.wait(float(delay)):
                 raise engine.SyncCancelled("cancelled_at_safe_boundary")
 
+        pre_attempt_manifest = None
         if unit["stage"] == "generator_sync":
             group = runtime_unit
 
             def action():
+                nonlocal pre_attempt_manifest
                 raise_if_cancelled()
+                expected_manifest, pre_attempt_manifest = generator_manifest_snapshot(unit, expected_identity)
                 return engine.apply_group_transaction(
                     group["folder"],
                     group["master"],
@@ -2693,6 +2698,7 @@ class App:
                     progress_callback=progress_callback,
                     process_output_callback=process_output,
                     cancel_requested=cancel_requested,
+                    expected_manifest_fingerprint=expected_manifest,
                 )
         else:
             row = runtime_unit
@@ -2705,7 +2711,7 @@ class App:
                     progress_callback,
                 )
 
-        return execute_with_bounded_publish_retry(
+        attempt = execute_with_bounded_publish_retry(
             action,
             capture_identity=lambda: dependency_identity(
                 unit,
@@ -2718,6 +2724,9 @@ class App:
             on_attempt_event=on_attempt_event,
             expected_identity=expected_identity,
         )
+        if attempt.get("conflicts"):
+            attempt["pre_attempt_manifest"] = pre_attempt_manifest
+        return attempt
 
     @staticmethod
     def _record_connected_identity_rebases(
@@ -2745,21 +2754,57 @@ class App:
             )
 
     @staticmethod
-    def _failed_unit_continuation(unit, successors, identities, settings, attempt, report, guards, failure):
+    def _failed_unit_continuation(unit, successors, identities, settings, attempt, report, guards, failure,
+                                  unit_results):
         if attempt.get("conflicts"):
             failure.update(reason_token=attempt["reason_token"], conflicts=copy.deepcopy(attempt["conflicts"]))
-        peers, protected = independent_successors_after_failure(
-            unit, successors, identities, settings, attempt, getattr(report, "ownership_is_current", None),
-        )
+        owner = getattr(report, "ownership_is_current", None)
+        decision = external_manifest_continuation(unit, successors, identities, settings, attempt, owner)
+        pending_predecessors = {}
+        retained = []
+        if decision is None:
+            peers, protected = independent_successors_after_failure(unit, successors, identities, settings, attempt, owner)
+        else:
+            peers = list(decision["updates"])
+            protected = decision["protected"]
+            pending_predecessors = decision["pending_predecessors"]
+            retained = [member for member in [unit, *successors] if member["unit_id"] in decision["withheld"]]
+            failure["external_manifest_rebases"] = {}
+            for entry in unit_results:
+                uid = entry["unit_id"]
+                if uid in decision["withheld"]:
+                    entry["manifest_replan_required"] = {"conflict_unit_id": unit["unit_id"],
+                                                         "conflicts": copy.deepcopy(attempt["conflicts"])}
+                    if uid in decision["confirmed_replans"]:
+                        entry["manifest_replan_required"]["confirmed_group_sha256"] = decision["confirmed_replans"][uid]
+                if uid in decision["updates"]:
+                    update = decision["updates"][uid]
+                    identities[uid] = update["identity"]
+                    failure["external_manifest_rebases"][uid] = {k: v for k, v in update.items() if k != "identity"}
         if peers:
             field = "preserved_dependency_digest" if attempt.get("conflicts") else "unchanged_dependency_digest"
             failure[field] = protected["digest"]
             failure["independent_successor_ids"] = peers
-            guards[unit["unit_id"]] = {"peers": set(peers), "identity": protected}
+        if peers or retained:
+            guards[unit["unit_id"]] = {"peers": set(peers), "identity": protected,
+                                       "pending_predecessors": pending_predecessors, "retained": retained}
 
     @staticmethod
     def _guarded_failures_for(unit, guards):
         return {uid: entry["identity"] for uid, entry in guards.items() if unit["unit_id"] in entry["peers"]}
+
+    @staticmethod
+    def _blocking_unresolved_units(unit, unavailable, guards, protected=()):
+        # A peer whose mapping changed never ran. Its shared JSON alone cannot
+        # block a separate group checked against that exact external document.
+        released = set()
+        retained = list(protected)
+        for uid, guard in guards.items():
+            retained.extend(guard["retained"])
+            if unit["unit_id"] in guard["peers"]:
+                released.add(uid)
+                released.update(guard["pending_predecessors"].get(unit["unit_id"], ()))
+        return blocking_predecessors(unit, unavailable, released_manifest_only=released, retained=retained)
 
     def _finish_connected_payload(
         self,
@@ -3012,7 +3057,7 @@ class App:
             plan_order = [row["unit_id"] for row in runtime_units]
             for unit_index, unit in enumerate(runtime_units):
                 guard = self._guarded_failures_for(unit, failed_guards)
-                blockers = [uid for uid in blocking_predecessors(unit, unavailable) if uid not in guard]
+                blockers = self._blocking_unresolved_units(unit, unavailable, failed_guards)
                 if blockers:
                     update_unit_result(
                         payload["unit_results"], unit["unit_id"],
@@ -3183,7 +3228,7 @@ class App:
                         })
                     self._failed_unit_continuation(
                         unit, runtime_units[unit_index + 1:], execution_identities, settings,
-                        attempt, report, failed_guards, failure,
+                        attempt, report, failed_guards, failure, payload["unit_results"],
                     )
                     payload["failures"].append(failure)
                     update_unit_result(
@@ -3465,12 +3510,18 @@ class App:
                 "protected_success_count": len(
                     protected_success_identities
                 ),
+                "confirmed_manifest_replans": plan["confirmed_manifest_replans"],
                 "post_attempt_validations": [],
             }
 
             if not plan["units"]:
+                affected = [
+                    entry["selector"]["master"] for entry in exact_source["unit_results"]
+                    if entry.get("manifest_replan_required") and entry["unit_id"] in plan["ineligible_overlaps"]
+                ]
                 payload["retry_invalidated"] = [
-                    "all failed units overlap a previously successful unit; "
+                    "shared manifest ownership or mapping needs a fresh plan: " + ", ".join(affected)
+                    if affected else "all failed units overlap a previously successful unit; "
                     "failed-only retry is ineligible without a fresh full plan"
                 ]
                 self._finish_connected_payload(
@@ -3498,12 +3549,14 @@ class App:
             retry_execution_identities = copy.deepcopy(
                 plan["current_identities"]
             )
+            retained = [member for member in runtime_units if member["unit_id"] in plan["ineligible_overlaps"]
+                        or member["unit_id"] in protected_success_identities]
             unavailable = []
             retried_successes = []
             failed_guards = {}
             for retry_index, unit in enumerate(plan["units"]):
                 guard = self._guarded_failures_for(unit, failed_guards)
-                blockers = [uid for uid in blocking_predecessors(unit, unavailable) if uid not in guard]
+                blockers = self._blocking_unresolved_units(unit, unavailable, failed_guards, retained)
                 if blockers:
                     unavailable.append(unit)
                     continue
@@ -3675,7 +3728,7 @@ class App:
                         })
                     self._failed_unit_continuation(
                         unit, plan["units"][retry_index + 1:], retry_execution_identities,
-                        settings, attempt, report, failed_guards, failure,
+                        settings, attempt, report, failed_guards, failure, payload["unit_results"],
                     )
                     update_unit_result(
                         payload["unit_results"],
@@ -3707,8 +3760,7 @@ class App:
                     )
                     guarded_identities.update(guard)
                     for remaining_unit in plan["units"][retry_index + 1:]:
-                        released = self._guarded_failures_for(remaining_unit, failed_guards)
-                        if any(uid not in released for uid in blocking_predecessors(remaining_unit, unavailable)):
+                        if self._blocking_unresolved_units(remaining_unit, unavailable, failed_guards, retained):
                             continue
                         guarded_identities[remaining_unit["unit_id"]] = (
                             copy.deepcopy(retry_execution_identities[

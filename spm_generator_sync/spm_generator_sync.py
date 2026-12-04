@@ -63,8 +63,10 @@ from cluster_blend_sync import discover_cluster_blend_relations
 from speedtree_export_options_contract import require_texture_skip_writing
 from speedtree_cli_runtime import verification_export_command
 try:
+    from . import manifest_publication
     from .process_stream import ProcessCancelled, run_streaming_process
 except ImportError:  # direct script/GUI-engine loading puts TOOL_DIR on sys.path
+    import manifest_publication
     from process_stream import ProcessCancelled, run_streaming_process
 from speedtree_pipeline_contract import speedtree_generator_guid
 
@@ -3237,11 +3239,15 @@ def load_manifest_snapshot(folder: Path) -> tuple[dict, str | None]:
 
     folder = Path(folder)
     path = folder / MANIFEST_NAME
+    if manifest_publication.has_pending(path):
+        with InterprocessMutex(path, timeout=10).acquire():
+            manifest_publication.recover_pending(path)
     raw = None
     for _attempt in range(2):
         try:
             before = path.stat()
-            candidate = path.read_bytes()
+            with manifest_publication.open_committed(path) as stream:
+                candidate = stream.read()
             after = path.stat()
         except FileNotFoundError:
             if not path.exists():
@@ -3296,12 +3302,21 @@ _UNCONDITIONAL_MANIFEST = object()
 def save_manifest(folder: Path, manifest: dict, *, expected_fingerprint=_UNCONDITIONAL_MANIFEST) -> Path:
     folder = Path(folder)
     path = folder / MANIFEST_NAME
-    temporary = folder / f".{MANIFEST_NAME}.{uuid.uuid4().hex}.tmp"
-    try:
-        temporary.write_bytes(_manifest_bytes(manifest))
-        with InterprocessMutex(path, timeout=10).acquire():
-            if expected_fingerprint is not _UNCONDITIONAL_MANIFEST:
-                _assert_version(path, expected_fingerprint, "publish")
+    payload = _manifest_bytes(manifest)
+    with InterprocessMutex(path, timeout=10).acquire():
+        if manifest_publication.has_pending(path):
+            manifest_publication.recover_pending(path)
+        if expected_fingerprint is not _UNCONDITIONAL_MANIFEST:
+            _assert_version(path, expected_fingerprint, "publish")
+            if expected_fingerprint is not None:
+                observed = manifest_publication.publish_existing(path, expected_fingerprint, payload)
+                if observed != expected_fingerprint:
+                    raise _conflict(path, expected_fingerprint, observed, "publish")
+                return path
+
+        temporary = folder / f".{MANIFEST_NAME}.{uuid.uuid4().hex}.tmp"
+        try:
+            temporary.write_bytes(payload)
             if expected_fingerprint is None:
                 # An external program may create the manifest after the check.
                 try:
@@ -3313,8 +3328,8 @@ def save_manifest(folder: Path, manifest: dict, *, expected_fingerprint=_UNCONDI
                     raise _conflict(path, None, _fingerprint_or_absent(path), "publish") from exc
             else:
                 os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+        finally:
+            temporary.unlink(missing_ok=True)
     return path
 
 
@@ -3987,6 +4002,8 @@ def build_group_sync_plans(
     master_name: str,
     follower_names: list[str] | None = None,
     progress_callback=None,
+    *,
+    expected_manifest_fingerprint=_UNCONDITIONAL_MANIFEST,
 ) -> dict[str, object]:
     """Build one normalized master plus all selected follower patches in memory."""
 
@@ -3994,6 +4011,9 @@ def build_group_sync_plans(
     if progress_callback is not None:
         progress_callback("설정과 마스터 읽는 중", 2)
     manifest, manifest_fingerprint = load_manifest_snapshot(folder)
+    if (expected_manifest_fingerprint is not _UNCONDITIONAL_MANIFEST
+            and expected_manifest_fingerprint != manifest_fingerprint):
+        raise _conflict(folder / MANIFEST_NAME, expected_manifest_fingerprint, manifest_fingerprint, "preflight")
     group = find_group(manifest, master_name)
     configured = {item.get("file"): item for item in group.get("followers", [])}
     selected = follower_names or list(configured)
@@ -4058,6 +4078,8 @@ def apply_group_transaction(
     process_output_callback=None,
     cancel_requested=None,
     skip_blocked_scale: bool = False,
+    *,
+    expected_manifest_fingerprint=_UNCONDITIONAL_MANIFEST,
 ) -> dict:
     """Preflight, backup, write, verify, and rollback a whole master group.
 
@@ -4070,6 +4092,7 @@ def apply_group_transaction(
         master_name,
         follower_names,
         progress_callback=progress_callback,
+        expected_manifest_fingerprint=expected_manifest_fingerprint,
     )
     _raise_if_cancelled(cancel_requested)
     folder = prepared["folder"]
