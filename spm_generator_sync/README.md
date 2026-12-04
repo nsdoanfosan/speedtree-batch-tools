@@ -120,6 +120,8 @@ Base에서 자식에만 있는 구조는 적용 시 삭제합니다. 자식 구�
    - 한 그룹 또는 Cluster가 실패하면 읽기·쓰기 파일이나 생성물 폴더가 겹치는 후속 단위를
      보류합니다. 보류한 단위에 의존하는 후속 작업도 기다립니다. 독립 연결은 원래 순서대로
      처리하며 결과와 선행 단위 ID를 `spm_generator_sync/reports/connected_sync_cluster_refresh_*.json`에 기록합니다.
+     두 Generator 그룹이 관계 JSON만 공유하면 각 마스터와 자식의 소유 관계를 확인합니다.
+     선행 실패 뒤에도 같은 FIFO 소유권과 입력 SHA-256이 유지되고 롤백 오류가 없으면 다음 그룹을 실행합니다.
    - 다른 작업이 진행 중이면 기존 FIFO 대기열에 들어갑니다. 실제 차례가 시작될 때 계보
      manifest와 Cluster registry를 다시 읽으므로, 앞 작업에서 OFF가 된 관계를 오래된
      화면 스냅샷으로 다시 ON 처리하지 않습니다.
@@ -144,6 +146,8 @@ Base에서 자식에만 있는 구조는 적용 시 삭제합니다. 자식 구�
      검증합니다. 보수적 read/write set과 overlap graph에서 기존 성공 단위와 생성물을 공유하는
      실패 단위는 mutation 전에 failed-only retry 부적격으로 처리하고, 예상 밖 드리프트가
      생겨도 다음 단위를 실행하지 않은 채 새 전체 계획을 요구합니다.
+     별개 Generator 그룹이 공유한 관계 JSON은 저장한 그룹이 기록한 발행 전후 SHA-256으로 검증합니다.
+     다른 그룹의 파일과 이력이 유지되면 남은 그룹만 재개합니다.
    - JSON atomic publish가 구조화된 pre-commit/rollback 성공 증명을 제공한 permission/lock
      오류만 현재 공용 queue lease와 동일 dependency identity 아래에서 0.2초/0.5초 backoff로
      최대 3회 시도합니다. 각 attempt 시작 직전에 전체 identity를 다시 캡처하며 Cluster는 설치된

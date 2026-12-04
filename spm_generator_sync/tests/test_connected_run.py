@@ -1408,6 +1408,34 @@ class ConnectedRunContractTests(unittest.TestCase):
                 self.assertEqual(plan["units"], [])
                 self.assertIn(units[1]["unit_id"], plan["ineligible_overlaps"])
 
+    def test_first_failure_requires_unchanged_bytes_clean_rollback_and_current_owner(self):
+        import connected_run as contract
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            groups = [("a.spm", "f.spm"), ("b.spm", "g.spm")]
+            for group in groups:
+                for name in group:
+                    (folder / name).write_bytes(name.encode())
+            (folder / "spm_generator_sync.json").write_text(json.dumps({
+                "groups": [{"master": master, "followers": [{"file": child}]} for master, child in groups],
+            }))
+            units = connected_unit_records([
+                {"folder": folder, "master": master, "names": [child]} for master, child in groups
+            ], [])
+            settings = {"production_code_identity": contract.production_code_identity(), "verify_speedtree": False}
+            identities = scope_dependency_identities(units, settings)
+            def remaining(owned, reason):
+                return contract.independent_successors_after_unchanged_failure(
+                    units[0], units[1:], identities, settings,
+                    {"classification": classify_failure(reason)}, lambda: owned,
+                )
+            self.assertEqual(remaining(True, "fixture read failed"), [units[1]["unit_id"]])
+            self.assertEqual(remaining(False, "fixture read failed"), [])
+            self.assertEqual(remaining(True, "[transaction_rollback_failed]"), [])
+            (folder / "f.spm").write_bytes(b"unrestored")
+            self.assertEqual(remaining(True, "fixture write failed"), [])
+
     def test_exact_report_identity_rejects_tampering(self):
         with tempfile.TemporaryDirectory() as temporary:
             copied = Path(temporary) / "partial.json"

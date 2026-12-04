@@ -43,6 +43,7 @@ from connected_run import (
     connected_unit_records,
     dependency_identity,
     execute_with_bounded_publish_retry,
+    independent_successors_after_unchanged_failure,
     legacy_or_current_summary,
     load_exact_report,
     new_unit_results,
@@ -2990,8 +2991,12 @@ class App:
             cancelled_exc = None
             forced_status = None
             unavailable = []
+            released_predecessors = {}
+            failed_baselines = {}
+            plan_order = [row["unit_id"] for row in runtime_units]
             for unit_index, unit in enumerate(runtime_units):
-                blockers = blocking_predecessors(unit, unavailable)
+                released = released_predecessors.get(unit["unit_id"], ())
+                blockers = [uid for uid in blocking_predecessors(unit, unavailable) if uid not in released]
                 if blockers:
                     update_unit_result(
                         payload["unit_results"], unit["unit_id"],
@@ -2999,6 +3004,16 @@ class App:
                     )
                     unavailable.append(unit)
                     continue
+                guard = {uid: failed_baselines[uid] for uid in released}
+                if guard:
+                    try:
+                        validate_preserved_unit_identities(
+                            runtime_units, plan_order, guard, settings, protected_outcome="unchanged failed"
+                        )
+                    except RetryPlanInvalid as exc:
+                        payload["retry_invalidated"] = list(exc.reasons)
+                        forced_status = "stale"
+                        break
                 runtime_unit = runtime_by_id[unit["unit_id"]]
                 if unit["stage"] == "generator_sync":
                     label = (
@@ -3151,6 +3166,17 @@ class App:
                                 ) or ()
                             ),
                         })
+                    independent = independent_successors_after_unchanged_failure(
+                        unit, runtime_units[unit_index + 1:], execution_identities, settings, attempt,
+                        getattr(report, "ownership_is_current", None),
+                    )
+                    if independent:
+                        uid = unit["unit_id"]
+                        failed_baselines[uid] = execution_identities[uid]
+                        failure["unchanged_dependency_digest"] = failed_baselines[uid]["digest"]
+                        failure["independent_successor_ids"] = independent
+                        for successor in independent:
+                            released_predecessors.setdefault(successor, []).append(uid)
                     payload["failures"].append(failure)
                     update_unit_result(
                         payload["unit_results"],
@@ -3161,6 +3187,19 @@ class App:
                     unavailable.append(unit)
                     if attempt.get("ownership_lost"):
                         forced_status = "failed"
+                if guard and not forced_status:
+                    try:
+                        guarded = validate_preserved_unit_identities(
+                            runtime_units, plan_order, guard, settings, protected_outcome="unchanged failed",
+                            manifest_writer=unit, manifest_peers=released,
+                            manifest_publication=(
+                                attempt["result"].get("manifest_publication") if attempt["ok"] else None
+                            ),
+                        )
+                        failed_baselines.update(guarded)
+                    except RetryPlanInvalid as exc:
+                        payload["retry_invalidated"] = list(exc.reasons)
+                        forced_status = "stale"
                 payload["summary"] = summarize_unit_results(
                     payload["unit_results"]
                 )
