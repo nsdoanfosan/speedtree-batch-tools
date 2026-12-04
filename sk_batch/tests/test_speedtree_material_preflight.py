@@ -355,6 +355,13 @@ class SpeedTreeMaterialPreflightTests(unittest.TestCase):
             text = output.getvalue()
             self.assertIn(preflight.SPEEDTREE_SLOT_WAIT_MARKER, text)
             self.assertIn(preflight.SPEEDTREE_SLOT_ACQUIRED_MARKER, text)
+            with mock.patch.object(preflight, "require_texture_skip_writing"), redirect_stdout(output):
+                regenerated = preflight.run_export(args, helper, force_reexport=True)
+            recovery = regenerated["fbx"]["kwargs"]
+            self.assertIs(recovery["force_reexport"], True)
+            self.assertIs(recovery["allow_verification_fallback"], False)
+            self.assertEqual(recovery["spm"], spm)
+            self.assertEqual(recovery["targets"], targets)
 
             events.clear()
             with mock.patch.object(

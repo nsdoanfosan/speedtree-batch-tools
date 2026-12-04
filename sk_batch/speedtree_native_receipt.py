@@ -42,6 +42,34 @@ class NativeReceiptFingerprintMismatch(NativeReceiptError):
     """The requested historical receipt has been replaced by different bytes."""
 
 
+def validate_exported_native_bundle(bundle, *, source_spm, regenerate=None):
+    """Read the strict receipt, regenerating a rejected exporter cache once."""
+    def read_receipt(exports):
+        path = (exports.get("fbx") or {}).get("native_receipt")
+        if not path:
+            raise NativeReceiptError("SpeedTree FBX export has no native receipt")
+        return load_native_export_receipt(path, source_spm=source_spm)
+
+    exports = bundle.get("exports", bundle)
+    try:
+        return bundle, read_receipt(exports)
+    except NativeReceiptError as exc:
+        if regenerate is None or (exports.get("fbx") or {}).get("cache_hit") is not True:
+            raise
+        reason = str(exc)
+
+    fresh = regenerate()
+    fresh_exports = fresh.get("exports", fresh)
+    if any((fresh_exports.get(kind) or {}).get("cache_hit") is not False for kind in exports):
+        raise NativeReceiptError("native receipt regeneration did not produce fresh requested exports")
+    receipt = read_receipt(fresh_exports)
+    fresh_exports["fbx"]["native_receipt_cache_recovery"] = {
+        "status": "regenerated_from_spm",
+        "rejected_cache_reason": reason,
+    }
+    return fresh, receipt
+
+
 def _windows_write_time_100ns(path):
     stat = Path(path).stat()
     return stat.st_mtime_ns // 100 + 116444736000000000
