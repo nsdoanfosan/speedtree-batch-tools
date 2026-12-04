@@ -66,6 +66,50 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
         self.jobs.append(job)
         return job
 
+    def test_full_run_stops_after_save_if_the_worker_loses_its_lease(self):
+        from test_spm_generator_sync import make_master, make_target, write_spm
+
+        groups, targets = [], []
+        for name in ("a", "b"):
+            folder = self.board / name
+            folder.mkdir(parents=True)
+            write_spm(folder / "master.spm", make_master())
+            write_spm(folder / "target.spm", make_target())
+            manifest = GUI.engine.set_master(GUI.engine.default_manifest(), "master.spm")
+            GUI.engine.assign_follower(manifest, "master.spm", "target.spm", {
+                "Leaf 2": "Leaf", "BranchBig": "Branch", "BranchSmall": None, "End 2": "End",
+            })
+            GUI.engine.save_manifest(folder, manifest)
+            groups.append({"folder": folder, "master": "master.spm", "names": ["target.spm"]})
+            targets.append(folder / "target.spm")
+        app = self.app
+        app.config = {"sk_only": False}
+        app.verify_var = mock.Mock()
+        app.verify_var.get.return_value = False
+        app.connected_board_scope = mock.Mock(return_value={"groups": groups, "cluster_rows": [], "skipped": []})
+        app._start_job = mock.Mock()
+        owner = {"current": True}
+        before = [path.read_bytes() for path in targets]
+        def progress(_stage, _percent):
+            pass
+        progress.ownership_is_current = lambda: owner["current"]
+        original = GUI.engine.apply_group_transaction
+        def write_and_lose_lease(*args, **kwargs):
+            result = original(*args, **kwargs)
+            owner["current"] = False
+            return result
+        with mock.patch.object(GUI.messagebox, "askyesno", return_value=True), mock.patch.object(
+            GUI.engine, "apply_group_transaction", side_effect=write_and_lose_lease
+        ) as transaction, mock.patch.object(GUI, "REPORT_DIR", self.root / "reports"):
+            app.apply_connected_board()
+            result = app._start_job.call_args.args[1](progress)
+        self.assertEqual(transaction.call_count, 1)
+        self.assertNotEqual(targets[0].read_bytes(), before[0])
+        self.assertEqual(targets[1].read_bytes(), before[1])
+        self.assertEqual(result["status"], "stale")
+        self.assertEqual([row["outcome"] for row in result["unit_results"]], ["failed", "pending"])
+        self.assertFalse(GUI.can_resume_report(result))
+
     def test_completed_retry_retires_its_source_before_another_click_or_worker(self):
         self.record("failed")
         _, original = self.app._latest_connected_retry_report()
