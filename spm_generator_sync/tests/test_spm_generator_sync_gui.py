@@ -1068,7 +1068,8 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
             if entry["stage"] == "cluster_refresh"
         )
         self.assertEqual(cluster_unit["outcome"], "pending")
-        self.assertNotIn("result", cluster_unit)
+        self.assertEqual(cluster_unit["result"]["blocked_by_unit_ids"],
+                         [captured["unit_results"][0]["unit_id"]])
         app.refresh.assert_called_once()
         self.assertIn(
             "실패 1",

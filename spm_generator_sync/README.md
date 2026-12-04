@@ -117,8 +117,9 @@ Base에서 자식에만 있는 구조는 적용 시 삭제합니다. 자식 구�
      Cluster만 현재 연결 대상에 재적용합니다.
    - 독립·미지정 SPM과 `OFF`·`PARTIAL` Cluster는 연결 실행 범위에서 제외합니다.
      크기 폭증 위험으로 건너뛴 자식은 보고서에 사유를 남깁니다.
-   - 한 그룹 또는 Cluster가 실패하면 다음 단위 실행 전에 멈추며, 실행별 결과는
-     `spm_generator_sync/reports/connected_sync_cluster_refresh_*.json`에 기록합니다.
+   - 한 그룹 또는 Cluster가 실패하면 읽기·쓰기 파일이나 생성물 폴더가 겹치는 후속 단위를
+     보류합니다. 보류한 단위에 의존하는 후속 작업도 기다립니다. 독립 연결은 원래 순서대로
+     처리하며 결과와 선행 단위 ID를 `spm_generator_sync/reports/connected_sync_cluster_refresh_*.json`에 기록합니다.
    - 다른 작업이 진행 중이면 기존 FIFO 대기열에 들어갑니다. 실제 차례가 시작될 때 계보
      manifest와 Cluster registry를 다시 읽으므로, 앞 작업에서 OFF가 된 관계를 오래된
      화면 스냅샷으로 다시 ON 처리하지 않습니다.
@@ -126,13 +127,14 @@ Base에서 자식에만 있는 구조는 적용 시 삭제합니다. 자식 구�
      원자적으로 checkpoint됩니다. `run_id`, queue 소유권, 순서가 고정된 `unit_id`,
      성공/실패/실행 중 상태, SHA-256 dependency identity, 실패 분류와 bounded retry 시도를
      보존합니다. checkpoint가 실패하면 다음 mutation은 시작하지 않습니다.
-   - 새 실행은 앞선 단위가 성공했더라도 단위 실패가 있으면 `failed`로 끝납니다.
-     이전 버전의 `partial` 보고서도 읽을 수 있습니다.
+   - 실패와 성공이 함께 있으면 `partial`, 성공 없이 실패하면 `failed`로 기록합니다.
      receipt에는 Generator/Cluster 성공·실패 수와 정확한 보고서 path/SHA-256/size가 남습니다.
-   - `연결 실패 단위만 재시도`는 현재 보드의 마지막 연결 실행에서 공용 FIFO가
+   - `실패·미실행 연결 이어서 처리`는 현재 보드의 마지막 연결 실행에서 공용 FIFO가
      path/SHA-256/size로 확인한 v2 `failed` 또는 `partial` 보고서를 사용합니다.
+     성공과 미실행만 남은 `incomplete` 보고서도 동일한 검증을 거쳐 이어서 처리합니다.
      자기 차례에 같은 보고서가 최신인지 확인하고 현재 보드를 다시 스캔합니다.
-     재시도 도중 멈추면 아직 손대지 않은 실패 단위의 기록을 보존합니다.
+     실패한 단위와 앞서 보류한 단위를 원래 순서대로 처리합니다. 재개한 그룹끼리 정상적으로
+     공유 파일을 갱신하면 변경된 파일과 해당 작업의 ID를 기록합니다.
      전체 단위 순서, 설정/도구/코드, SPM/blend/registry, Atlas
      target/scope/global receipt, normalization receipt, isolated-source cache 및 생성물 디렉터리
      inventory와 Blender가 실제 로드한 `atlas_leaf_mesh_builder`/
