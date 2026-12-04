@@ -5879,6 +5879,141 @@ class SafetyTests(unittest.TestCase):
                 self.assertEqual(ET.tostring(self._bark_cluster(path)), original_cluster)
                 self._assert_bark_normalized(path, result, expected_inputs)
 
+    @staticmethod
+    def _bark_postprocessor(graph, role, uid):
+        record = next(row for row in sbs_auto._graph_output_source_records(graph)
+                      if row["identifier"] == role)
+        node = ET.fromstring(f"""
+            <compNode><uid v="{uid}"/><connections><connection>
+              <identifier v="input1"/><connRef v="{record['conn_ref']}"/>
+              <connRefOutput v="{record['conn_ref_output']}"/></connection></connections>
+              <compOutputs><compOutput><uid v="{uid + 1}"/></compOutput></compOutputs>
+              <compImplementation><compFilter><filter v="pixelprocessor"/><parameters>
+                <parameter><name v="gain"/><paramValue><constantValueFloat1 v="0.75"/>
+                </paramValue></parameter></parameters></compFilter></compImplementation>
+            </compNode>""")
+        graph.find("compNodes").append(node)
+        edge = record["bridges"][0]["connection"]
+        edge.find("connRef").set("v", str(uid))
+        edge.remove(edge.find("connRefOutput"))  # Designer omits an unambiguous output pin.
+        return node
+
+    @staticmethod
+    def _bark_render_job(path):
+        return migrate_current_sk_textures.build_job({
+            "folder": str(path.parent), "atlas_base": "T_bark",
+            "m_graph_sbs": str(path), "m_graph": "T_bark",
+        })
+
+    def test_partial_authored_outputs_keep_every_existing_pin_and_parameter(self):
+        path = self._copy_bark_fixture("bark_six_outputs.sbs")
+        tree = ET.parse(path)
+        graph = tree.find("content/graph")
+        self._bark_postprocessor(graph, "color", 800)
+        self._bark_postprocessor(graph, "subsurface", 810)
+        tree.write(path, encoding="utf-8", xml_declaration=True)
+
+        def nodes_by_uid(graph):
+            return {sbs_auto._node_uid(node): ET.tostring(node).strip()
+                    for node in graph.findall("compNodes/compNode")}
+
+        def bridges(graph):
+            return {row["identifier"]: (row["uid"], row["conn_ref"], row["conn_ref_output"])
+                    for row in sbs_auto._graph_output_source_records(graph)}
+
+        original_nodes = nodes_by_uid(graph)
+        original_bridges = bridges(graph)
+        first = self._bark_render_job(path)
+        self.assertEqual((first["mode"], first["normalize_cluster"]), ("direct", True))
+        sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+        normalized = ET.parse(path).find("content/graph")
+        for uid, node in original_nodes.items():
+            self.assertEqual(nodes_by_uid(normalized)[uid], node, uid)
+        outputs = bridges(normalized)
+        self.assertEqual(set(outputs), set(sbs_auto.CLUSTER_GRAPH_OUTPUTS))
+        self.assertEqual({name: outputs[name] for name in original_bridges}, original_bridges)
+
+        second = self._bark_render_job(path)
+        self.assertEqual((second["mode"], second["normalize_cluster"]), ("direct", False))
+        saved = path.read_bytes()
+        self.assertFalse(sbs_auto.normalize_graph_through_cluster(path, "T_bark")["changed"])
+        self.assertEqual(path.read_bytes(), saved)
+
+    def test_broken_postprocessing_paths_remain_ambiguous(self):
+        for case in ("wrong_role", "missing_pin", "cycle", "duplicate_input"):
+            with self.subTest(case=case):
+                path = self._copy_bark_fixture("bark_six_outputs.sbs")
+                tree = ET.parse(path)
+                graph = tree.find("content/graph")
+                node = self._bark_postprocessor(graph, "color", 800)
+                self._bark_postprocessor(graph, "subsurface", 810)
+                edge = node.find("connections/connection")
+                if case == "wrong_role":
+                    edge.find("connRefOutput").set("v", "305")  # Cluster.Height
+                elif case == "missing_pin":
+                    edge.remove(edge.find("connRefOutput"))  # Cluster exposes ten pins.
+                elif case == "cycle":
+                    edge.find("connRef").set("v", "800")
+                    edge.find("connRefOutput").set("v", "801")
+                else:
+                    node.find("connections").append(copy.deepcopy(edge))
+                tree.write(path, encoding="utf-8", xml_declaration=True)
+                self._assert_bark_rejected_without_writing(path)
+
+    def test_only_the_authored_render_can_certify_preexisting_outputs(self):
+        path = self._copy_bark_fixture("bark_six_outputs.sbs")
+        tree = ET.parse(path)
+        self._bark_postprocessor(tree.find("content/graph"), "color", 800)
+        tree.write(path, encoding="utf-8", xml_declaration=True)
+        sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+        job = self._bark_render_job(path)
+        migrate = migrate_current_sk_textures
+        paths = migrate.output_paths(job["out_dir"], "T_bark")
+        Path(job["out_dir"]).mkdir()
+        for role, image in paths.items():
+            image.write_bytes(role.encode())
+        cluster = path.parent / "Cluster_System_01.sbsar"
+        cluster.write_bytes(b"archive")
+        with mock.patch.object(sbs_auto, "cluster_sbsar", return_value=cluster):
+            migrate._record_job_manifest(job, paths.values())  # Existing-file adoption.
+            self.assertIsNone(migrate.current_authored_render(job))
+            inputs = migrate._authored_render_inputs(job)
+            rendered = migrate._authored_render_evidence(job, inputs)
+            migrate._record_job_manifest(job, paths.values(), authored_graph_render=rendered)
+            migrate._record_job_manifest(job, paths.values())  # Re-record material targets.
+            self.assertEqual(migrate.current_authored_render(job), rendered)
+
+            color = paths["color"]
+            timestamps = color.stat()
+            color.write_bytes(b"wrong")
+            os.utime(color, ns=(timestamps.st_atime_ns, timestamps.st_mtime_ns))
+            self.assertIsNone(migrate.current_authored_render(job))
+            color.write_bytes(b"color")
+            self.assertEqual(migrate.current_authored_render(job), rendered)
+            cluster.write_bytes(b"changed archive")
+            self.assertIsNone(migrate.current_authored_render(job))
+
+    def test_complete_authored_outputs_render_an_independent_height_in_place(self):
+        path = self._copy_bark_fixture("bark_six_outputs.sbs")
+        sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+        tree = ET.parse(path)
+        graph = tree.find("content/graph")
+        self._bark_postprocessor(graph, "color", 800)
+        height = next(r for r in sbs_auto._graph_output_source_records(graph)
+                      if r["identifier"] == "height")
+        edge = height["bridges"][0]["connection"]
+        edge.find("connRef").set("v", "50")
+        edge.find("connRefOutput").set("v", "51")
+        tree.write(path, encoding="utf-8", xml_declaration=True)
+        saved = path.read_bytes()
+        state = sbs_auto.graph_cluster_normalization_state(path, "T_bark")
+        self.assertFalse(state["standard_outputs_through_cluster"]["height"])
+        job = self._bark_render_job(path)
+        self.assertEqual((job["mode"], job["normalize_cluster"]), ("direct", False))
+        with self.assertRaisesRegex(RuntimeError, "ambiguous Cluster output wiring"):
+            sbs_auto.normalize_graph_through_cluster(path, "T_bark")
+        self.assertEqual(path.read_bytes(), saved)
+
     def test_ambiguous_bark_output_routes_leave_package_untouched(self):
         for case in ("omitted_pin", "wrong_channel", "missing_component_output",
                      "missing_output_bridging", "mixed_raw_output", "second_bridge_to_raw"):
