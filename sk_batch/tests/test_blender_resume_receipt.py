@@ -669,6 +669,32 @@ class BlenderResumeQueueTests(unittest.TestCase):
         self.assertNotIn("blend_resume_receipt", app.state[iid])
         self.assertNotIn("blend_resume_receipt", app.items[iid])
 
+    def test_legacy_ready_signature_validates_only_its_new_native_receipt_field(self):
+        gui = load_gui_module()
+        app = self.make_app(gui)
+        spm = Path("SK_tree_existing.spm")
+        iid = str(spm)
+        old = ((1, 2),)
+        new = old + (("native_skin", (3, 4)),)
+        app._scan_generation = 3
+        app._live_poll_active = True
+        app.items = {iid: {"spm": spm}}
+        app.state = {iid: {"blend_status": "최신 ✓"}}
+        app._current_push_status_text = mock.Mock(return_value="준비됨")
+        app._assembly_output_state = mock.Mock(side_effect=AssertionError("unrelated full audit"))
+        snapshot = [(iid, spm, (), old, None, {"wind_override": "auto"})]
+        with (
+            mock.patch.object(gui.App, "_live_status_signature", return_value=new),
+            mock.patch.object(gui, "_validate_existing_native_skin") as validate,
+            mock.patch.object(gui, "refresh_state"), mock.patch.object(gui, "save_state"),
+            mock.patch.object(gui, "save_leaf_contract_cache"),
+        ):
+            app._poll_live_file_status_worker(3, snapshot)
+        validate.assert_called_once()
+        app._assembly_output_state.assert_not_called()
+        self.assertEqual(app.state[iid]["live_status_signature"], new)
+        self.assertEqual(app.state[iid]["blend_status"], "최신 ✓")
+
 
 if __name__ == "__main__":
     unittest.main()
