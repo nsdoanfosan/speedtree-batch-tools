@@ -286,34 +286,88 @@ def _resources_intersect(left: Mapping[str, Any], right: Mapping[str, Any]) -> b
     return False
 
 
-def _overlapping_resources(left_sets, right_sets):
+def _is_spm(resource):
+    return resource["kind"] == "file" and resource["path"].casefold().endswith(".spm")
+
+
+def _physical_location(path, cache):
+    if path not in cache:
+        try:
+            resolved = _path_key(Path(path).resolve())
+            try:
+                status = os.stat(path)
+                file_id = (status.st_dev, status.st_ino) if status.st_ino else None
+            except FileNotFoundError:
+                file_id = None
+            cache[path] = (resolved, file_id)
+        except (OSError, RuntimeError):
+            cache[path] = None
+    return cache[path]
+
+
+def _physical_spm_overlap(left, right, cache):
+    """Match planned SPM files, including aliases into a declared Cluster tree."""
+    if not ((_is_spm(left) and (_is_spm(right) or right["kind"] == "tree"))
+            or (_is_spm(right) and left["kind"] == "tree")):
+        return False
+    a = _physical_location(left["path"], cache)
+    b = _physical_location(right["path"], cache)
+    if a is None or b is None:
+        return True  # The named file or directory could not be identified.
+    if a[0] == b[0] or (a[1] is not None and a[1] == b[1]):
+        return True
+    if left["kind"] == "tree":
+        return b[0].startswith(a[0].rstrip(os.sep) + os.sep)
+    if right["kind"] == "tree":
+        return a[0].startswith(b[0].rstrip(os.sep) + os.sep)
+    return False
+
+
+def _overlapping_resources(left_sets, right_sets, physical_cache=None):
     for left_mode, right_mode in (("write", "read"), ("write", "write"), ("read", "write")):
         for left in left_sets.get(left_mode) or ():
             for right in right_sets.get(right_mode) or ():
-                if _resources_intersect(left, right):
+                if (_resources_intersect(left, right)
+                        or (physical_cache is not None and _physical_spm_overlap(left, right, physical_cache))):
                     yield left, right
 
 
-def blocking_predecessors(unit, unavailable):
+def blocking_predecessors(unit, unavailable, *, released_manifest_only=(), retained=()):
     """List earlier unresolved units that share mutable resources with this unit."""
 
-    return [
-        prior["unit_id"] for prior in unavailable
-        if next(_overlapping_resources(prior["resource_sets"], unit["resource_sets"]), None)
-    ]
+    # Only a failure or retry needs physical ownership checks. A cached
+    # location lasts for this decision, never across an intervening write.
+    physical_cache = {}
+    pending = {prior["unit_id"]: prior for prior in unavailable}
+    protected = {prior["unit_id"]: prior for prior in retained}
+    blockers = []
+    for uid, prior in {**pending, **protected}.items():
+        if uid == unit["unit_id"]:
+            continue
+        manifest = (_path_key(Path(prior["selector"]["folder"]) / "spm_generator_sync.json")
+                    if uid in released_manifest_only else None)
+        for left, right in _overlapping_resources(prior["resource_sets"], unit["resource_sets"], physical_cache):
+            if uid not in pending and not (_is_spm(left) or _is_spm(right)):
+                continue  # A later held unit protects its SPMs regardless of execution order.
+            if manifest and _path_key(left["path"]) == manifest and _path_key(right["path"]) == manifest:
+                continue
+            blockers.append(uid)
+            break
+    return blockers
 
 
-def unit_overlap_graph(units: Iterable[Mapping[str, Any]]) -> list[dict]:
+def unit_overlap_graph(units: Iterable[Mapping[str, Any]], *, physical_spms=False) -> list[dict]:
     """Return sealed conservative mutation-overlap edges for an ordered plan."""
 
     units = [copy.deepcopy(dict(unit)) for unit in units]
     edges = []
+    physical_cache = {} if physical_spms else None
     for left_index, left in enumerate(units):
         left_sets = left.get("resource_sets") or _unit_resource_sets(left)
         for right in units[left_index + 1:]:
             right_sets = right.get("resource_sets") or _unit_resource_sets(right)
             intersections = [
-                resource["path"] for pair in _overlapping_resources(left_sets, right_sets)
+                resource["path"] for pair in _overlapping_resources(left_sets, right_sets, physical_cache)
                 for resource in pair
             ]
             if intersections:
@@ -1580,18 +1634,183 @@ def _input_at(identity, path):
     return next((entry for entry in identity.get("inputs", ()) if _path_key(entry["path"]) == key), {})
 
 
-def _manifest_owners(path):
-    raw = path.read_bytes()
+def _manifest_contents(raw):
+    def unique_keys(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate manifest keys")
+        return obj
+
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
+    if not isinstance(data.get("groups"), list) or not isinstance(data.get("independent", []), list):
+        raise ValueError("invalid manifest ownership lists")
     owners = {}
-    data = json.loads(raw.decode("utf-8"))
+
+    def record(name, role, master):
+        if not isinstance(name, str) or not name or Path(name).name != name or name.endswith((" ", ".")):
+            raise ValueError("ambiguous manifest filename")
+        owners.setdefault(name.casefold(), []).append((role, master))
+
+    groups = {}
     for group in data["groups"]:
         name = group["master"]
-        owners.setdefault(name.casefold(), []).append(("master", name))
+        record(name, "master", name)
+        groups[name] = group
+        if not isinstance(group.get("followers", []), list):
+            raise ValueError("invalid manifest follower list")
         for row in group.get("followers", ()):
-            owners.setdefault(row["file"].casefold(), []).append(("follower", name))
+            record(row["file"], "follower", name)
     for name in data.get("independent", ()):
-        owners.setdefault(name.casefold(), []).append(("independent", None))
+        record(name, "independent", None)
+    return data.get("version", 1), groups, owners
+
+
+def _manifest_owners(path):
+    raw = path.read_bytes()
+    _, _, owners = _manifest_contents(raw)
     return hashlib.sha256(raw).hexdigest(), owners
+
+
+def generator_manifest_snapshot(unit, identity):
+    """Retain the exact pre-attempt document in memory for external-publish reconciliation."""
+    path = Path(unit["selector"]["folder"]) / "spm_generator_sync.json"
+    expected = _input_at(identity, path).get("sha256")
+    try:
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() == expected:
+            return expected, raw
+    except OSError:
+        pass
+    return expected, None
+
+
+def _group_projection(unit, contents):
+    version, groups, owners = contents
+    selector = unit["selector"]
+    master = selector["master"]
+    group = groups.get(master)
+    if not group or owners.get(master.casefold()) != [("master", master)]:
+        return None
+    children = [row["file"] for row in group.get("followers", ())]
+    if (not set(selector["followers"]).issubset(children)
+            or any(owners[name.casefold()] != [("follower", master)] for name in children)):
+        return None
+    # The engine plans from categories and follower mappings. Its writer
+    # preserves user metadata in the latest manifest it loaded.
+    rows = [{key: row.get(key) for key in ("file", "base_map", "base_map_confirmed")}
+            for row in group.get("followers", ())]
+    return {"version": version, "master": master, "base_categories": group.get("base_categories"),
+            "followers": sorted(rows, key=lambda r: r["file"].casefold())}
+
+
+def _only_confirmed_mapping_changed(unit, old, new):
+    """Compare group inputs except newly confirmed maps of selected followers."""
+    before = copy.deepcopy(old)
+    after = copy.deepcopy(new)
+    children = set(unit["selector"]["followers"])
+    old_rows = {r["file"]: r for r in before["followers"]}
+    for row in after["followers"]:
+        name = row["file"]
+        previous = old_rows.get(name)
+        if name not in children or previous is None or previous == row:
+            continue
+        if row.get("base_map_confirmed") is not True or not isinstance(row.get("base_map"), dict):
+            return False
+        for key in ("base_map", "base_map_confirmed"):
+            previous.pop(key, None)
+            row.pop(key, None)
+    return before == after
+
+
+def _regular_generator_inputs(unit, identity):
+    selector = unit["selector"]
+    for name in (selector["master"], *selector["followers"], "spm_generator_sync.json"):
+        path = Path(selector["folder"]) / name
+        row = _input_at(identity, path)
+        if row.get("kind") != "file" or row.get("symlink") or row.get("reparse_point"):
+            return False
+        try:
+            if path.stat().st_nlink != 1:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def external_manifest_continuation(unit, successors, identities, settings, attempt, owner_check):
+    """Replan only intact, disjoint groups after a measured external manifest replacement."""
+    if unit["stage"] != "generator_sync":
+        return None
+    path = Path(unit["selector"]["folder"]) / "spm_generator_sync.json"
+    conflicts = attempt.get("conflicts") or ()
+    edits = [row for row in conflicts if _path_key(row["path"]) == _path_key(path)]
+    if not edits:
+        return None
+    peers = [peer for peer in successors if peer["stage"] == "generator_sync"
+             and _path_key(peer["selector"]["folder"]) == _path_key(path.parent)]
+    units = [unit, *peers]
+    withheld = {u["unit_id"] for u in units}
+    closed = {"withheld": withheld, "updates": {}, "protected": None, "pending_predecessors": {},
+              "confirmed_replans": {}}
+    original = attempt.get("pre_attempt_manifest")
+    if (len(conflicts) != 1 or attempt.get("ownership_lost") or not callable(owner_check)
+            or not owner_check() or attempt.get("reason_token") != "sync_external_change" or original is None):
+        return closed
+    try:
+        observed = path.read_bytes()
+        before = hashlib.sha256(original).hexdigest()
+        after = hashlib.sha256(observed).hexdigest()
+        if (edits[0]["expected_sha256"] != before or edits[0]["observed_sha256"] != after
+                or before == after):
+            return closed
+        old, new = _manifest_contents(original), _manifest_contents(observed)
+        current = scope_dependency_identities(units, settings)
+        manifest_change = [{"kind": "file", "path": str(path)}]
+        # A regular target may also be reachable through another group's
+        # symlink. Check both endpoints, even when that other group is held.
+        aliases = set()
+        physical_cache = {}
+        manifest_key = _path_key(path)
+        for index, left in enumerate(units):
+            for right in units[index + 1:]:
+                overlaps = _overlapping_resources(left["resource_sets"], right["resource_sets"], physical_cache)
+                if any(_path_key(resource["path"]) != manifest_key for pair in overlaps for resource in pair):
+                    aliases.update((left["unit_id"], right["unit_id"]))
+        updates = {}
+        confirmed_replans = {}
+        for member in units:
+            uid = member["unit_id"]
+            planned, live = identities[uid], current[uid]
+            only_manifest_changed = (
+                _input_at(planned, path).get("sha256") == before and _input_at(live, path).get("sha256") == after
+                and _identity_rebase_changes(planned, live, manifest_change) == manifest_change
+            )
+            if member is unit and not only_manifest_changed:
+                return closed  # The failed transaction did not prove rollback of its other inputs.
+            previous = _group_projection(member, old)
+            revised = _group_projection(member, new)
+            if (not only_manifest_changed or not previous or not revised or uid in aliases
+                    or not _regular_generator_inputs(member, live)):
+                continue
+            if previous != revised:
+                if _only_confirmed_mapping_changed(member, previous, revised):
+                    confirmed_replans[uid] = _digest(revised)
+                continue
+            withheld.discard(uid)
+            if member is not unit:
+                updates[uid] = {
+                    "manifest_path": str(path), "expected_sha256": before, "observed_sha256": after,
+                    "group_sha256": _digest(previous), "previous_digest": planned["digest"],
+                    "digest": live["digest"], "identity": live,
+                }
+        if not owner_check():
+            return {**closed, "withheld": {u["unit_id"] for u in units}}
+        pending = {uid: [blocked["unit_id"] for blocked in peers if blocked["unit_id"] in withheld]
+                   for uid in updates}
+        return {"withheld": withheld, "updates": updates, "protected": current[unit["unit_id"]],
+                "pending_predecessors": pending, "confirmed_replans": confirmed_replans}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {**closed, "withheld": {u["unit_id"] for u in units}}
 
 
 def _separate_manifest_groups(left, right, resources, identities, manifest_cache, verified_units):
@@ -1765,7 +1984,7 @@ def validate_failed_retry_plan(
         reasons.append("report has no failed units to retry")
     if reasons:
         raise RetryPlanInvalid(reasons)
-    overlap_edges = unit_overlap_graph(current_units)
+    overlap_edges = unit_overlap_graph(current_units, physical_spms=True)
     succeeded_ids = {
         str(entry.get("unit_id") or "")
         for entry in report_units
@@ -1773,7 +1992,30 @@ def validate_failed_retry_plan(
     }
     failed_ids = {entry["unit_id"] for entry in failed}
     ineligible = {}
+    confirmed_replans = {}
+    for entry in failed:
+        hold = entry.get("manifest_replan_required")
+        if not hold:
+            continue
+        uid = entry["unit_id"]
+        member = current_by_id[uid]
+        digest = hold.get("confirmed_group_sha256")
+        raw = generator_manifest_snapshot(member, current_identities[uid])[1] if digest else None
+        verified = False
+        if raw is not None:
+            try:
+                group = _group_projection(member, _manifest_contents(raw))
+                verified = group is not None and _digest(group) == digest
+            except (ValueError, TypeError, KeyError, AttributeError):
+                pass
+        if verified:
+            # Normal application rebuilds plans against the live Base mappings
+            # and validates the SPMs before its first write.
+            confirmed_replans[uid] = digest
+        else:
+            ineligible[uid] = [{"reason": "external_manifest_requires_fresh_plan", **copy.deepcopy(hold)}]
     manifest_peers = {}
+    disjoint_edges = set()
     manifest_cache = {}
     verified_units = set()
     for edge in overlap_edges:
@@ -1785,6 +2027,7 @@ def validate_failed_retry_plan(
             manifest_cache, verified_units,
         ):
             manifest_peers.setdefault(writer, []).append(peer)
+            disjoint_edges.add((left, right))
             continue
         if left in failed_ids and right in succeeded_ids:
             ineligible.setdefault(left, []).append(copy.deepcopy(edge))
@@ -1792,17 +2035,20 @@ def validate_failed_retry_plan(
             ineligible.setdefault(right, []).append(copy.deepcopy(edge))
     # If an earlier unresolved unit must stay untouched, its downstream
     # consumers cannot be resumed on the assumption it already succeeded.
+    retained = [current_by_id[uid] for uid in ineligible]
     unavailable = []
     for unit in current_units:
         unit_id = unit["unit_id"]
         if unit_id not in failed_ids:
             continue
         if unit_id not in ineligible:
-            prior_ids = set(blocking_predecessors(unit, unavailable))
+            prior_ids = {uid for uid in blocking_predecessors(unit, unavailable, retained=retained)
+                         if (uid, unit_id) not in disjoint_edges}
             if prior_ids:
                 ineligible[unit_id] = [
                     edge for edge in overlap_edges
-                    if edge["right_unit_id"] == unit_id and edge["left_unit_id"] in prior_ids
+                    if (edge["right_unit_id"] == unit_id and edge["left_unit_id"] in prior_ids)
+                    or (edge["left_unit_id"] == unit_id and edge["right_unit_id"] in prior_ids)
                 ]
         if unit_id in ineligible:
             unavailable.append(unit)
@@ -1814,6 +2060,7 @@ def validate_failed_retry_plan(
         ],
         "ineligible_overlaps": ineligible,
         "manifest_peers": manifest_peers,
+        "confirmed_manifest_replans": confirmed_replans,
         "overlap_graph": overlap_edges,
         "source_unit_results": copy.deepcopy(report_units),
         "current_identities": current_identities,
