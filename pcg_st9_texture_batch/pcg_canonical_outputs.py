@@ -669,6 +669,7 @@ def record_canonical_output(
     *,
     producer_source,
     producer_tool="PCG ST9 Texture",
+    authored_graph_render=None,
 ):
     """Verify one six-map set and atomically upsert its manifest entry."""
     asset_root_value = row.get("folder")
@@ -758,11 +759,19 @@ def record_canonical_output(
         },
         "generated_at": now,
     }
-    outputs = [
-        output for output in payload.get("outputs") or []
-        if str(output.get("texture_base") or "").casefold()
-        != texture_base.casefold()
-    ]
+    outputs = []
+    for output in payload.get("outputs") or []:
+        if str(output.get("texture_base") or "").casefold() != texture_base.casefold():
+            outputs.append(output)
+            continue
+        previous = output.get("producer")
+        if (authored_graph_render is None and isinstance(previous, dict)
+                and previous.get("source") == entry["producer"]["source"]):
+            # Updating material targets alone preserves the historical render.
+            # Its source and output hashes must still match before it can be reused.
+            authored_graph_render = previous.get("authored_graph_render")
+    if authored_graph_render is not None:
+        entry["producer"]["authored_graph_render"] = authored_graph_render
     outputs.append(entry)
     payload["outputs"] = sorted(
         outputs,

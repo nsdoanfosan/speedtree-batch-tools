@@ -103,6 +103,7 @@ import sbs_auto
 from migrate_current_sk_textures import (
     build_job as build_texture_job,
     complete_output_set,
+    current_authored_render,
     expected_job_size,
     job_needs_source_repair,
     run_job as run_texture_job,
@@ -477,6 +478,16 @@ def step3_existing_output_freshness(job):
             "fresh": False,
             "reason": "output_set_incomplete",
             "dependencies": [],
+            "outputs": [str(path) for path in outputs],
+        }
+    if job.get("authored_outputs"):
+        # Older archive renders can be newer than their SBS while omitting
+        # authored nodes. Matching render evidence also covers unchanged
+        # maps that deliberately kept their old filesystem timestamps.
+        verified = current_authored_render(job) is not None
+        return {
+            "fresh": verified,
+            "reason": "authored_graph_render_verified" if verified else "authored_graph_render_required",
             "outputs": [str(path) for path in outputs],
         }
     dependencies = step3_job_dependency_paths(job)
