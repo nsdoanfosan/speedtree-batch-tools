@@ -571,6 +571,7 @@ class BaseSyncResult:
     created_base: bool = False
     added_node_details: list[dict[str, str]] = field(default_factory=list)
     removed_node_details: list[dict[str, str]] = field(default_factory=list)
+    local_placement_details: list[dict[str, str]] = field(default_factory=list)
     changed_properties: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -678,6 +679,10 @@ class SyncPlan:
             lines.extend(
                 f"  - 자식 Generator 삭제: {detail['path']} ({detail['type']})"
                 for detail in item.removed_node_details
+            )
+            lines.extend(
+                f"  로컬 BaseRef 배치 경로 보존: {detail['name']} ({detail['guid']})"
+                for detail in item.local_placement_details
             )
             lines.extend(f"  ⚠ {warning}" for warning in item.warnings)
             for detail in item.added_node_details:
@@ -1280,15 +1285,41 @@ class SPMDocument:
         }
         self.children: dict[str, list[str]] = defaultdict(list)
         self.parent: dict[str, str] = {}
+        incoming: dict[str, list[str]] = defaultdict(list)
         self.link_by_pair: dict[tuple[str, str], ET.Element] = {}
         for link in self.links:
             source = _child_text(link, "SourceGUID")
             target = _child_text(link, "TargetGUID")
             self.children[source].append(target)
+            incoming[target].append(source)
             self.parent[target] = source
             self.link_by_pair[(source, target)] = link
         for source in list(self.children):
             self.children[source].sort(key=self._sort_key)
+        # Even when an ancestor is surplus to the mapped master tree, its
+        # edge and transform still place the follower's local references.
+        self.reference_guids = {self.generator_guid(ref) for ref in self.base_refs()}
+        self.placement_ancestors = set(self.reference_guids)
+        pending = list(self.reference_guids)
+        while pending:
+            for parent in incoming.get(pending.pop(), ()):
+                if parent not in self.placement_ancestors:
+                    self.placement_ancestors.add(parent)
+                    pending.append(parent)
+        self.shared_children = {guid for guid, parents in incoming.items() if len(parents) > 1}
+
+    def governed_children(self, guid: str) -> list[str]:
+        return [child for child in self.child_guids(guid) if child not in self.reference_guids]
+
+    def removable_subtrees(self, guid: str):
+        """Keep local reference paths intact while pruning their surplus side branches."""
+        if guid in self.shared_children:
+            raise SyncError(f"{self.path.name}: 삭제할 Generator의 부모 연결이 여러 개입니다: {guid}")
+        if guid not in self.placement_ancestors:
+            yield guid
+        elif guid not in self.reference_guids:
+            for child in self.governed_children(guid):
+                yield from self.removable_subtrees(child)
 
     def _sort_key(self, guid: str) -> tuple[int, int]:
         generator = self.by_guid.get(guid)
@@ -1662,10 +1693,12 @@ def standardize_base_colors(
     document: SPMDocument,
     categories: dict[str, str | None],
     preserve_foreground_guids: set[str] | None = None,
+    local_placement_roots: set[str] | None = None,
 ) -> tuple[int, list[str]]:
     updates = 0
     warnings: list[str] = []
     preserve_foreground_guids = preserve_foreground_guids or set()
+    local_placement_roots = local_placement_roots or set()
     processed: set[str] = set()
     for base in document.base_nodes():
         name = document.generator_name(base)
@@ -1678,8 +1711,12 @@ def standardize_base_colors(
             warnings.append(f"색 분류가 없는 Base: {name}")
             continue
         regular_color = base_role_color(category, name)
-        member_guids = [document.generator_guid(base), *document.descendants(document.generator_guid(base))]
-        for guid in member_guids:
+        member_guids = [document.generator_guid(base)]
+        while member_guids:
+            guid = member_guids.pop()
+            if guid in processed or guid in local_placement_roots:
+                continue
+            member_guids.extend(document.governed_children(guid))
             node = document.by_guid.get(guid)
             if node is not None and set_icon_palette(
                     node, regular_color,
@@ -2144,6 +2181,8 @@ def clone_subtree(
     detail_path: str = "",
 ) -> str | None:
     source = source_document.by_guid[source_guid]
+    if source_guid in source_document.shared_children:
+        raise SyncError(f"{source_document.path.name}: 복제할 Generator의 부모 연결이 여러 개입니다: {source_guid}")
     if source_document.generator_type(source) == "BaseRef":
         result.warnings.append(
             f"BaseRef는 파일별 배치이므로 자동 추가하지 않음: "
@@ -2203,7 +2242,7 @@ def clone_subtree(
     # Make the new node visible to recursive calls without a full rebuild.
     target_document.by_guid[new_guid] = clone
     target_document.children[target_parent_guid].append(new_guid)
-    for child_guid in source_document.child_guids(source_guid):
+    for child_guid in source_document.governed_children(source_guid):
         clone_subtree(
             source_document,
             target_document,
@@ -2221,7 +2260,7 @@ def clone_subtree(
 
 def _children_by_type(document: SPMDocument, guid: str) -> dict[str, list[str]]:
     grouped: dict[str, list[str]] = defaultdict(list)
-    for child_guid in document.child_guids(guid):
+    for child_guid in document.governed_children(guid):
         child = document.by_guid.get(child_guid)
         if child is not None:
             grouped[document.generator_type(child)].append(child_guid)
@@ -2239,7 +2278,7 @@ def _collect_subtree_details(
     if generator is None:
         return []
     generator_type = document.generator_type(generator)
-    if exclude_source_baseref and generator_type == "BaseRef":
+    if exclude_source_baseref and guid in document.reference_guids:
         return []
     name = document.generator_name(generator)
     current_path = f"{path_prefix} > {name}" if path_prefix else name
@@ -2279,16 +2318,19 @@ def remove_generator_subtree(
         )
         return 0
 
+    if guid in document.placement_ancestors:
+        result.local_placement_details.append({
+            "guid": guid, "name": document.generator_name(generator),
+            "type": document.generator_type(generator), "base": result.target_base,
+        })
+        removable = list(document.removable_subtrees(guid))
+        return sum(remove_generator_subtree(document, child, result, path_prefix) for child in removable)
+
     removed_guids = {guid, *document.descendants(guid)}
-    protected_refs = [
-        document.generator_guid(ref) for ref in document.base_refs()
-        if document.generator_guid(ref) in removed_guids
-    ]
-    if protected_refs:
+    shared = sorted(removed_guids & document.shared_children)
+    if shared:
         raise SyncError(
-            f"{document.path.name}: 자식 전용 Generator '{document.generator_name(generator)}' "
-            f"({guid}) 아래에 로컬 BaseRef가 있어 배치를 유지한 채 삭제할 수 없습니다. "
-            f"BaseRef 연결을 확인하세요: {', '.join(protected_refs)}"
+            f"{document.path.name}: 삭제할 Generator의 부모 연결이 여러 개입니다: {', '.join(shared)}"
         )
     details = _collect_subtree_details(
         document,
@@ -2351,6 +2393,9 @@ def sync_subtree(
 ) -> None:
     source = source_document.by_guid[source_guid]
     target = target_document.by_guid[target_guid]
+    for document, guid in ((source_document, source_guid), (target_document, target_guid)):
+        if guid in document.shared_children:
+            raise SyncError(f"{document.path.name}: 공통 Generator의 부모 연결이 여러 개입니다: {guid}")
     result.matched_nodes += 1
     if source_document.generator_type(source) != "BaseRef":
         count, names = sync_generator_properties(source, target)
@@ -2407,11 +2452,7 @@ def sync_subtree(
                     extra = _ensure_generator_extra(target_document.by_guid[new_guid])
                     _set_child_text(extra, "m_nOrderValue", str(last_order))
         for target_child in target_children[paired:]:
-            remove_generator_subtree(
-                target_document,
-                target_child,
-                result,
-            )
+            remove_generator_subtree(target_document, target_child, result)
 
 
 def _set_base_ref_filter(generator: ET.Element, value: str) -> bool:
@@ -2771,6 +2812,9 @@ def build_sync_plan(
         target,
         target_color_categories,
         preserve_foreground_guids=legacy_cluster_guids,
+        local_placement_roots={
+            detail["guid"] for result in plan.base_results for detail in result.local_placement_details
+        },
     )
     plan.target_color_updates = target_color_updates
     plan.warnings.extend(color_warnings)
@@ -2839,7 +2883,7 @@ def base_sync_signature(
             return {
                 "type": document.generator_type(generator),
                 "properties": props,
-                "children": [visit(child) for child in document.child_guids(guid)],
+                "children": [visit(child) for child in document.governed_children(guid)],
             }
 
         payload.append({"base": canonical_base_name(base_name), "category": category,
@@ -2851,6 +2895,8 @@ def base_sync_signature(
 def _managed_target_payload(
     target_document: SPMDocument,
     target_guid: str,
+    source_document: SPMDocument,
+    source_guid: str | None = None,
 ) -> dict[str, object]:
     """Hash all master-governed follower structure, including new extras."""
 
@@ -2863,11 +2909,17 @@ def _managed_target_payload(
                 properties.append(_normalized_xml(prop))
     children = []
     target_groups = _children_by_type(target_document, target_guid)
+    source_groups = _children_by_type(source_document, source_guid) if source_guid else {}
     for generator_type in sorted(target_groups):
-        if generator_type == "BaseRef":
-            continue
-        for child_guid in target_groups[generator_type]:
-            children.append(_managed_target_payload(target_document, child_guid))
+        matches = source_groups.get(generator_type, [])
+        for index, child in enumerate(target_groups[generator_type]):
+            if index < len(matches):
+                children.append(_managed_target_payload(
+                    target_document, child, source_document, matches[index]
+                ))
+            else:
+                for removable in target_document.removable_subtrees(child):
+                    children.append(_managed_target_payload(target_document, removable, source_document))
     return {
         "type": target_document.generator_type(target),
         "properties": properties,
@@ -2899,7 +2951,8 @@ def target_sync_signature(
             "target": canonical_base_name(target_name),
             "source": canonical_base_name(source_name),
             "tree": _managed_target_payload(
-                target_document, target_document.generator_guid(target_base)
+                target_document, target_document.generator_guid(target_base),
+                source_document, source_document.generator_guid(source_base),
             ),
         })
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -2915,10 +2968,12 @@ def _structure_delta(
     target_base_name: str = "",
     missing_details: list[dict[str, str]] | None = None,
     remove_details: list[dict[str, str]] | None = None,
-) -> tuple[int, int, int]:
+    local_details: list[dict[str, str]] | None = None,
+) -> tuple[int, int, int, int]:
     common = 1
     missing = 0
     remove = 0
+    local = 0
     source_groups = _children_by_type(source_document, source_guid)
     target_groups = _children_by_type(target_document, target_guid)
     for generator_type in sorted(set(source_groups) | set(target_groups)):
@@ -2926,15 +2981,16 @@ def _structure_delta(
         target_children = target_groups.get(generator_type, [])
         paired = min(len(source_children), len(target_children))
         for index in range(paired):
-            child_common, child_missing, child_remove = _structure_delta(
+            child_common, child_missing, child_remove, child_local = _structure_delta(
                 source_document, target_document,
                 source_children[index], target_children[index],
                 source_base_name, target_base_name,
-                missing_details, remove_details,
+                missing_details, remove_details, local_details,
             )
             common += child_common
             missing += child_missing
             remove += child_remove
+            local += child_local
         for source_child in source_children[paired:]:
             details = _collect_subtree_details(
                 source_document,
@@ -2946,16 +3002,21 @@ def _structure_delta(
             if missing_details is not None:
                 missing_details.extend(details)
         for target_child in target_children[paired:]:
-            details = _collect_subtree_details(
-                target_document,
-                target_child,
-                target_base_name,
-                exclude_source_baseref=True,
-            )
-            remove += len(details)
-            if remove_details is not None:
-                remove_details.extend(details)
-    return common, missing, remove
+            if target_child in target_document.placement_ancestors:
+                local += 1
+                if local_details is not None:
+                    node = target_document.by_guid[target_child]
+                    local_details.append({
+                        "guid": target_child, "base": target_base_name,
+                        "name": target_document.generator_name(node),
+                        "type": target_document.generator_type(node),
+                    })
+            for removable in target_document.removable_subtrees(target_child):
+                details = _collect_subtree_details(target_document, removable, target_base_name)
+                remove += len(details)
+                if remove_details is not None:
+                    remove_details.extend(details)
+    return common, missing, remove, local
 
 
 def compare_base_structure(
@@ -2987,7 +3048,7 @@ def compare_base_structure(
             totals["mapping_errors"] += 1
             continue
         used_source.add(source_document.generator_name(source_base))
-        common, missing, remove = _structure_delta(
+        common, missing, remove, local = _structure_delta(
             source_document, target_document,
             source_document.generator_guid(source_base),
             target_document.generator_guid(target_base),
@@ -2995,10 +3056,12 @@ def compare_base_structure(
             target_document.generator_name(target_base),
             totals.get("missing_details") if include_details else None,
             totals.get("remove_details") if include_details else None,
+            totals.get("target_local_details") if include_details else None,
         )
         totals["common"] += common
         totals["missing"] += missing
         totals["remove"] += remove
+        totals["target_local"] += local
     for source_base in source_document.base_nodes():
         source_name = source_document.generator_name(source_base)
         if source_name not in used_source:

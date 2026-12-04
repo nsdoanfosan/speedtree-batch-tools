@@ -87,7 +87,7 @@ engine = _load_sibling_engine()
 CONFIG_PATH = TOOL_DIR / "spm_generator_sync_config.json"
 CACHE_PATH = TOOL_DIR / "spm_generator_sync_cache.json"
 REPORT_DIR = TOOL_DIR / "reports"
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 PROCESS_OUTPUT_BUFFER_LINES = 4096
 PROCESS_OUTPUT_LINE_CHARS = 4096
 DEFAULT_TREE_ROOT = Path(r"D:\OneDrive\Forestportfolio\02_nature\Tree")
@@ -1673,10 +1673,11 @@ class App:
             return
         missing = item.get("missing_details") or []
         remove = item.get("remove_details") or []
+        local = item.get("target_local_details") or []
         analysis_note = item.get("analysis_note")
         if analysis_note:
             self.delta_box.insert("end", analysis_note + "\n", "muted")
-        if not missing and not remove:
+        if not missing and not remove and not local:
             if not analysis_note:
                 self.delta_box.insert("end", "구조 차이 없음 — 마스터와 자식의 관리 대상 구조가 같습니다.", "muted")
             self.delta_box.configure(state="disabled")
@@ -1710,6 +1711,8 @@ class App:
                 remove,
                 "remove",
             )
+        if local:
+            insert_group("현재 SPM의 BaseRef 배치 경로 보존", local, "muted")
         self.delta_box.configure(state="disabled")
 
     def on_double_click(self, _event=None):

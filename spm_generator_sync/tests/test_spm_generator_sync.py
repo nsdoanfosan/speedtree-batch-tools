@@ -1936,19 +1936,106 @@ class GeneratorSyncTests(unittest.TestCase):
             ref = root.find("./Generators/Generator[GUID='target-ref']")
             ref.find("Level").text = "4"
             ref.find("./Properties/Property[Name='Settings:Base filter']/Value").text = "End 2"
+            # Keep the local placement chain and everything authored below the
+            # reference. The surplus side branch under the same host is governed.
+            root.find("Generators").extend([
+                ET.fromstring(generator_xml("placement", "Placement", "Frond", 4, [
+                    property_xml("Generation:First", "0.83")
+                ])),
+                ET.fromstring(generator_xml("local-leaf", "Local leaf", "Leaf Mesh", 6)),
+                ET.fromstring(generator_xml("surplus", "Surplus", "Knot", 4)),
+            ])
+            root.find("Links").extend([
+                ET.fromstring(link_xml("lp", "target-knot", "placement", "Host->Placement")),
+                ET.fromstring(link_xml("lr", "target-ref", "local-leaf", "Ref->Local leaf")),
+                ET.fromstring(link_xml("ls", "target-knot", "surplus", "Host->Surplus")),
+            ])
+            ref_link.find("SourceGUID").text = "placement"
+            ref.find("Level").text = "5"
             write_spm(target, ET.tostring(root, encoding="unicode"))
             mapping = {"Leaf 2": "Leaf", "BranchBig": "Branch", "BranchSmall": None, "End 2": "End"}
             manifest = sync.set_master(sync.default_manifest(), master.name)
             sync.assign_follower(manifest, master.name, target.name, mapping)
-            manifest_path = sync.save_manifest(folder, manifest)
+            sync.save_manifest(folder, manifest)
 
-            before = {path: path.read_bytes() for path in (master, target, manifest_path)}
-            with self.assertRaisesRegex(sync.SyncError, "Local reference host.*target-ref"):
-                sync.apply_group_transaction(
-                    folder, master.name, [target.name], verify_speedtree=False,
-                )
-            self.assertEqual({path: path.read_bytes() for path in before}, before)
-            self.assertFalse((folder / "_spm_backups").exists())
+            master_before = master.read_bytes()
+            source_doc = sync.SPMDocument.from_path(master)
+            original = sync.SPMDocument.from_path(target)
+            delta = sync.compare_base_structure(source_doc, original, mapping, include_details=True)
+            self.assertEqual([r["guid"] for r in delta["target_local_details"]], ["target-knot"])
+            self.assertEqual([r["guid"] for r in delta["remove_details"]], ["surplus"])
+            first = sync.apply_group_transaction(folder, master.name, [target.name], verify_speedtree=False)
+            self.assertEqual(first["status"], "applied")
+            saved = sync.SPMDocument.from_path(target)
+            self.assertEqual(master.read_bytes(), master_before)
+            for guid in ("target-knot", "placement", "local-leaf"):
+                self.assertEqual(ET.tostring(saved.by_guid[guid]), ET.tostring(original.by_guid[guid]))
+            for guid in ("target-knot", "placement", "target-ref", "local-leaf"):
+                self.assertEqual(saved.parent[guid], original.parent[guid])
+            self.assertEqual(saved.base_ref_filter(saved.by_guid["target-ref"]), "End 2")
+            self.assertEqual(property_value(saved.by_guid["target-ref"], "Generation:First"), "0.1")
+            self.assertNotIn("surplus", saved.by_guid)
+            self.assertEqual(property_value(saved.by_guid["target-leaf-branch"], "Generation:First"), "0.25")
+            self.assertIn("target-knot", "\n".join(first["plans"][0].summary_lines()))
+            self.assertEqual(sync.compare_base_structure(source_doc, saved, mapping)["remove"], 0)
+            signature = sync.target_sync_signature(source_doc, saved, mapping)
+            saved.by_guid["placement"].find("./Properties/Property/Value").text = "0.77"
+            self.assertEqual(sync.target_sync_signature(source_doc, saved, mapping), signature)
+            after = target.read_bytes()
+            second = sync.apply_group_transaction(folder, master.name, [target.name], verify_speedtree=False)
+            self.assertEqual((second["status"], second["changed_files"]), ("up_to_date", []))
+            self.assertEqual(target.read_bytes(), after)
+
+    def test_shared_surplus_node_cannot_be_removed_from_an_independent_owner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            master, target = folder / "master.spm", folder / "target.spm"
+            write_spm(master, make_master())
+            root = ET.fromstring(make_target())
+            root.find("Links").append(ET.fromstring(
+                link_xml("shared", "target-branch-small", "target-knot", "Independent->Knot")
+            ))
+            write_spm(target, ET.tostring(root, encoding="unicode"))
+            manifest = sync.set_master(sync.default_manifest(), master.name)
+            sync.assign_follower(manifest, master.name, target.name, {
+                "Leaf 2": "Leaf", "BranchBig": "Branch", "BranchSmall": None, "End 2": "End"
+            })
+            path = sync.save_manifest(folder, manifest)
+            before = [p.read_bytes() for p in (master, target, path)]
+            with self.assertRaisesRegex(sync.SyncError, "부모 연결이 여러 개.*target-knot"):
+                sync.apply_group_transaction(folder, master.name, [target.name], verify_speedtree=False)
+            self.assertEqual([p.read_bytes() for p in (master, target, path)], before)
+
+    def test_common_branch_is_governed_even_when_its_only_child_is_a_local_reference(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            master, target = folder / "master.spm", folder / "target.spm"
+            for path, xml, host, base_filter in (
+                (master, make_master(), "branch-child", "End"),
+                (target, make_target(), "target-branch-child", "End 2"),
+            ):
+                root = ET.fromstring(xml)
+                root.find("Generators").extend([
+                    ET.fromstring(generator_xml("owned-ref", "OwnedRef", "BaseRef", 3,
+                        [property_xml("Settings:Base filter", base_filter)])),
+                    ET.fromstring(generator_xml("local-mesh", "Local", "Leaf Mesh", 4,
+                        [property_xml("Leaves:Size", path.stem)])),
+                ])
+                root.find("Links").extend([
+                    ET.fromstring(link_xml("r", host, "owned-ref", "Host->Ref")),
+                    ET.fromstring(link_xml("g", "owned-ref", "local-mesh", "Ref->Mesh")),
+                ])
+                write_spm(path, ET.tostring(root, encoding="unicode"))
+            mapping = {"Leaf 2": "Leaf", "BranchBig": "Branch", "BranchSmall": None, "End 2": "End"}
+            manifest = sync.set_master(sync.default_manifest(), master.name)
+            sync.assign_follower(manifest, master.name, target.name, mapping)
+            sync.save_manifest(folder, manifest)
+            result = sync.apply_group_transaction(folder, master.name, [target.name], verify_speedtree=False)
+            self.assertEqual(result["status"], "applied")
+            saved = sync.SPMDocument.from_path(target)
+            self.assertEqual(property_value(saved.by_guid["target-branch-child"], "Generation:Last"), "0.7")
+            self.assertEqual(property_value(saved.by_guid["local-mesh"], "Leaves:Size"), "target")
+            self.assertEqual(saved.parent["owned-ref"], "target-branch-child")
 
     def test_appended_sibling_keeps_existing_follower_guid_matched_after_reload(self):
         with tempfile.TemporaryDirectory() as temp:
