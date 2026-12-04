@@ -286,6 +286,23 @@ def _resources_intersect(left: Mapping[str, Any], right: Mapping[str, Any]) -> b
     return False
 
 
+def _overlapping_resources(left_sets, right_sets):
+    for left_mode, right_mode in (("write", "read"), ("write", "write"), ("read", "write")):
+        for left in left_sets[left_mode]:
+            for right in right_sets[right_mode]:
+                if _resources_intersect(left, right):
+                    yield left, right
+
+
+def blocking_predecessors(unit, unavailable):
+    """List earlier unresolved units that share mutable resources with this unit."""
+
+    return [
+        prior["unit_id"] for prior in unavailable
+        if next(_overlapping_resources(prior["resource_sets"], unit["resource_sets"]), None)
+    ]
+
+
 def unit_overlap_graph(units: Iterable[Mapping[str, Any]]) -> list[dict]:
     """Return sealed conservative mutation-overlap edges for an ordered plan."""
 
@@ -295,20 +312,10 @@ def unit_overlap_graph(units: Iterable[Mapping[str, Any]]) -> list[dict]:
         left_sets = left.get("resource_sets") or _unit_resource_sets(left)
         for right in units[left_index + 1:]:
             right_sets = right.get("resource_sets") or _unit_resource_sets(right)
-            intersections = []
-            comparisons = (
-                (left_sets.get("write") or (), right_sets.get("read") or ()),
-                (left_sets.get("write") or (), right_sets.get("write") or ()),
-                (right_sets.get("write") or (), left_sets.get("read") or ()),
-            )
-            for left_resources, right_resources in comparisons:
-                for left_resource in left_resources:
-                    for right_resource in right_resources:
-                        if _resources_intersect(left_resource, right_resource):
-                            intersections.extend((
-                                _absolute_path(left_resource["path"]),
-                                _absolute_path(right_resource["path"]),
-                            ))
+            intersections = [
+                resource["path"] for pair in _overlapping_resources(left_sets, right_sets)
+                for resource in pair
+            ]
             if intersections:
                 edges.append({
                     "left_unit_id": left["unit_id"],
@@ -1254,6 +1261,7 @@ def execute_with_bounded_publish_retry(
                 "classification": classification,
                 "attempts": attempts,
                 "retry_exhausted": False,
+                "ownership_lost": True,
             }
         current_before_attempt = copy.deepcopy(dict(capture_identity()))
         if baseline is None:
@@ -1311,6 +1319,7 @@ def execute_with_bounded_publish_retry(
                 "classification": classification,
                 "attempts": attempts,
                 "retry_exhausted": False,
+                "ownership_lost": True,
             }
         emit({
             "event": "attempt_started",
@@ -1334,6 +1343,7 @@ def execute_with_bounded_publish_retry(
                 "classification": classification,
                 "attempts": attempts,
                 "retry_exhausted": False,
+                "ownership_lost": True,
             }
         try:
             result = action()
@@ -1447,12 +1457,9 @@ def status_from_unit_results(unit_results, *, cancelled: bool = False) -> str:
     pending = summary["generator"]["pending"] + summary["cluster"]["pending"]
     if cancelled:
         return "cancelled"
-    # A connected run is one pipeline, not a bag of independent jobs.  Once
-    # one unit fails, reporting the earlier mutations as a successful
-    # "partial" terminal outcome hides a broken handoff.  Historical partial
-    # reports remain readable, but newly sealed runs fail as a whole.
     if failed:
-        return "failed"
+        succeeded = summary["generator"]["succeeded"] + summary["cluster"]["succeeded"]
+        return "partial" if succeeded else "failed"
     if pending:
         return "incomplete"
     return "ok"
@@ -1487,11 +1494,12 @@ def apply_final_identities(unit_results: list[dict], identities) -> None:
             entry["dependency_identity"] = copy.deepcopy(identity)
 
 
-def selected_failed_units(report_payload: Mapping[str, Any]) -> list[dict]:
+def selected_failed_units(report_payload: Mapping[str, Any], *, include_pending=False) -> list[dict]:
+    outcomes = {"failed", "pending"} if include_pending else {"failed"}
     units = [
         copy.deepcopy(dict(entry))
         for entry in report_payload.get("unit_results") or ()
-        if entry.get("outcome") == "failed"
+        if entry.get("outcome") in outcomes
     ]
     seen = set()
     for unit in units:
@@ -1500,6 +1508,19 @@ def selected_failed_units(report_payload: Mapping[str, Any]) -> list[dict]:
             raise RetryPlanInvalid(["retry report has missing or duplicate unit IDs"])
         seen.add(unit_id)
     return units
+
+
+def can_resume_report(payload: Mapping[str, Any]) -> bool:
+    status = payload.get("status")
+    if status in {"partial", "failed"}:
+        return bool(selected_failed_units(payload, include_pending=True))
+    # Older failed-only retries could finish their sole failure and leave
+    # never-started siblings behind in a sealed "incomplete" receipt.
+    outcomes = {unit.get("outcome") for unit in payload.get("unit_results") or ()}
+    return (
+        status == "incomplete"
+        and outcomes <= {"succeeded", "pending"} and "pending" in outcomes
+    )
 
 
 def validate_failed_retry_plan(
@@ -1566,7 +1587,7 @@ def validate_failed_retry_plan(
             continue
         if current.get("digest") != expected.get("digest"):
             reasons.append(f"{unit_id} dependency identity changed")
-    failed = selected_failed_units(report_payload)
+    failed = selected_failed_units(report_payload, include_pending=True)
     if not failed:
         reasons.append("report has no failed units to retry")
     if reasons:
@@ -1586,6 +1607,22 @@ def validate_failed_retry_plan(
             ineligible.setdefault(left, []).append(copy.deepcopy(edge))
         if right in failed_ids and left in succeeded_ids:
             ineligible.setdefault(right, []).append(copy.deepcopy(edge))
+    # If an earlier unresolved unit must stay untouched, its downstream
+    # consumers cannot be resumed on the assumption it already succeeded.
+    unavailable = []
+    for unit in current_units:
+        unit_id = unit["unit_id"]
+        if unit_id not in failed_ids:
+            continue
+        if unit_id not in ineligible:
+            prior_ids = set(blocking_predecessors(unit, unavailable))
+            if prior_ids:
+                ineligible[unit_id] = [
+                    edge for edge in overlap_edges
+                    if edge["right_unit_id"] == unit_id and edge["left_unit_id"] in prior_ids
+                ]
+        if unit_id in ineligible:
+            unavailable.append(unit)
     return {
         "units": [
             current_by_id[entry["unit_id"]]
@@ -1773,9 +1810,9 @@ def validate_queue_anchored_report(job, payload, report_identity) -> dict:
         reasons.append("queue job is not a failed terminal record")
     if result.get("tool") != "spm_generator_sync":
         reasons.append("queue result belongs to another tool")
-    if result.get("outcome") not in {"partial", "failed"}:
+    if result.get("outcome") != payload.get("status") or not can_resume_report(payload):
         reasons.append("queue result is not failed-unit retry eligible")
-    if result.get("run_status") not in {"partial", "failed"}:
+    if result.get("run_status") != payload.get("status"):
         reasons.append("queue run status is not retry eligible")
     if result.get("report") != report_identity:
         reasons.append("queue report identity does not match exact bytes")
@@ -1829,6 +1866,8 @@ __all__ = [
     "PUBLISH_RETRY_DELAYS_SECONDS",
     "RetryPlanInvalid",
     "apply_final_identities",
+    "blocking_predecessors",
+    "can_resume_report",
     "classify_failure",
     "cluster_unit_record",
     "connected_settings",

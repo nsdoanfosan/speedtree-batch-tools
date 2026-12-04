@@ -37,6 +37,8 @@ from connected_run import (
     CONNECTED_REPORT_SCHEMA_VERSION,
     RetryPlanInvalid,
     apply_final_identities,
+    blocking_predecessors,
+    can_resume_report,
     connected_settings,
     connected_unit_records,
     dependency_identity,
@@ -636,7 +638,7 @@ class App:
         self.apply_connected_button.pack(side="left", padx=(5, 0))
         self.retry_connected_button = ttk.Button(
             actions,
-            text="연결 실패 단위만 재시도",
+            text="실패·미실행 연결 이어서 처리",
             command=self.retry_failed_connected_units,
         )
         self.retry_connected_button.pack(side="left", padx=(5, 0))
@@ -2829,7 +2831,7 @@ class App:
             return
 
         verify = bool(self.verify_var.get())
-        if groups and verify:
+        if groups and verify and not cluster_rows and not queue_busy:
             if not Path(self.config.get("speedtree_exe", "")).is_file():
                 messagebox.showerror(
                     "SpeedTree 경로",
@@ -2855,7 +2857,7 @@ class App:
             f"사전 제외: {len(skipped)}개\n\n"
             "순서: 마스터→자식 데이터 동기화 후 ON Cluster 결과를 재적용합니다.\n"
             "독립·미지정·OFF·PARTIAL 관계는 변경하지 않습니다. "
-            "한 단위가 실패하면 보고서를 저장하고 다음 연결을 시작하기 전에 멈춥니다."
+            "단위가 실패하면 파일을 공유하는 후속 연결을 보류하고 다른 연결을 계속합니다."
         )
         if verify and groups:
             message += "\nGenerator Sync 대상은 SpeedTree 10.1 사전검사를 수행합니다."
@@ -2968,7 +2970,16 @@ class App:
 
             cancelled_exc = None
             forced_status = None
+            unavailable = []
             for unit_index, unit in enumerate(runtime_units):
+                blockers = blocking_predecessors(unit, unavailable)
+                if blockers:
+                    update_unit_result(
+                        payload["unit_results"], unit["unit_id"],
+                        outcome="pending", result={"blocked_by_unit_ids": blockers},
+                    )
+                    unavailable.append(unit)
+                    continue
                 runtime_unit = runtime_by_id[unit["unit_id"]]
                 if unit["stage"] == "generator_sync":
                     label = (
@@ -3127,11 +3138,9 @@ class App:
                         outcome="failed",
                         failure=failure,
                     )
-                    # Connected units consume state produced by their
-                    # predecessors.  Continuing after a failed handoff turns
-                    # one pipeline defect into a misleading fan-out of
-                    # failures, so stop before the next unit can mutate data.
-                    forced_status = "failed"
+                    unavailable.append(unit)
+                    if attempt.get("ownership_lost"):
+                        forced_status = "failed"
                 payload["summary"] = summarize_unit_results(
                     payload["unit_results"]
                 )
@@ -3237,18 +3246,14 @@ class App:
                     continue
                 # A newer completed, interrupted or stale run retires the
                 # older failures, even when an idempotent retry changed no files.
-                if payload.get("status") not in {"partial", "failed"}:
+                if not can_resume_report(payload):
                     return None
                 anchor = validate_queue_anchored_report(
                     job,
                     payload,
                     exact_identity,
                 )
-                if (
-                    int(payload.get("schema_version") or 0)
-                    >= CONNECTED_REPORT_SCHEMA_VERSION
-                    and selected_failed_units(payload)
-                ):
+                if int(payload.get("schema_version") or 0) >= CONNECTED_REPORT_SCHEMA_VERSION:
                     return payload, anchor
             except (OSError, RetryPlanInvalid):
                 return None
@@ -3268,7 +3273,7 @@ class App:
             )
             return
         source_payload, source_anchor = latest
-        failed_units = selected_failed_units(source_payload)
+        failed_units = selected_failed_units(source_payload, include_pending=True)
         by_stage = {
             "generator_sync": sum(
                 unit.get("stage") == "generator_sync"
@@ -3280,12 +3285,12 @@ class App:
             ),
         }
         if not messagebox.askyesno(
-            "연결 실패 단위만 재시도",
+            "실패·미실행 연결 이어서 처리",
             "원본 보고서의 전체 단위 집합과 현재 파일 SHA-256을 먼저 "
             "재검증합니다. 하나라도 바뀌면 아무 단위도 실행하지 않고 새 "
             "계획을 요구합니다.\n\n"
-            f"Generator 실패: {by_stage['generator_sync']}개\n"
-            f"Cluster 실패: {by_stage['cluster_refresh']}개\n"
+            f"남은 Generator: {by_stage['generator_sync']}개\n"
+            f"남은 Cluster: {by_stage['cluster_refresh']}개\n"
             f"총 재시도 후보: {len(failed_units)}개\n\n"
             f"원본 보고서: {source_anchor['report']['path']}",
             parent=self.root,
@@ -3409,8 +3414,7 @@ class App:
                 )
                 return payload
 
-            # Keep each source failure and its retry eligibility until that
-            # unit actually starts. An earlier failure stops the pipeline.
+            # Retain each source outcome until its transaction actually starts.
             payload["status"] = "retrying"
             payload["summary"] = summarize_unit_results(
                 payload["unit_results"]
@@ -3426,7 +3430,13 @@ class App:
             retry_execution_identities = copy.deepcopy(
                 plan["current_identities"]
             )
+            unavailable = []
+            retried_successes = []
             for retry_index, unit in enumerate(plan["units"]):
+                blockers = blocking_predecessors(unit, unavailable)
+                if blockers:
+                    unavailable.append(unit)
+                    continue
                 baseline = retry_execution_identities[unit["unit_id"]]
                 current = dependency_identity(unit, settings)
                 if current.get("digest") != baseline.get("digest"):
@@ -3545,6 +3555,14 @@ class App:
                         retry_execution_identities,
                         rebase_updates,
                     )
+                    # Two units resumed in original order can publish to the
+                    # same resource, exactly as in the initial connected run.
+                    previous_updates = rebase_authorized_dependency_identities(
+                        unit, retried_successes, protected_success_identities, settings
+                    )
+                    self._record_connected_identity_rebases(
+                        payload["unit_results"], protected_success_identities, previous_updates
+                    )
                 else:
                     failure = {
                         "unit_id": unit["unit_id"],
@@ -3578,7 +3596,9 @@ class App:
                         outcome="failed",
                         failure=failure,
                     )
-                    forced_status = "failed"
+                    unavailable.append(unit)
+                    if attempt.get("ownership_lost"):
+                        forced_status = "failed"
 
                 # A Cluster retry may share generated artifacts with a unit
                 # that already succeeded. Rescan after every attempted
@@ -3599,6 +3619,8 @@ class App:
                         protected_success_identities
                     )
                     for remaining_unit in plan["units"][retry_index + 1:]:
+                        if blocking_predecessors(remaining_unit, unavailable):
+                            continue
                         guarded_identities[remaining_unit["unit_id"]] = (
                             copy.deepcopy(retry_execution_identities[
                                 remaining_unit["unit_id"]
@@ -3612,6 +3634,7 @@ class App:
                         capture_unit_ids=(unit["unit_id"],),
                     )
                     if attempt["ok"]:
+                        retried_successes.append(unit)
                         protected_success_identities[unit["unit_id"]] = (
                             copy.deepcopy(post_identities[unit["unit_id"]])
                         )

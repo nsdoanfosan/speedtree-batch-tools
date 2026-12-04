@@ -32,7 +32,7 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
             lambda: {"jobs": list(self.jobs)}
         )
 
-    def record(self, status, *, board=None, retry_of=None):
+    def record(self, status, *, board=None, retry_of=None, outcome=None):
         sequence = len(self.jobs) + 1
         job_id = f"job-{sequence}"
         report = self.root / f"{job_id}.json"
@@ -48,7 +48,7 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
             },
             "unit_results": [{
                 "unit_id": "cluster_refresh:one", "stage": "cluster_refresh",
-                "outcome": "succeeded" if succeeded else "failed",
+                "outcome": outcome or ("succeeded" if succeeded else "failed"),
             }],
         }
         if retry_of:
@@ -86,7 +86,14 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
             self.app.retry_failed_connected_units()
         self.assertIn("job-1.json", ask.call_args.args[1])
 
-    def test_stopping_retry_preserves_unattempted_failures_for_next_retry(self):
+    def test_sealed_incomplete_report_offers_untouched_units_only(self):
+        self.record("incomplete", outcome="pending")
+        payload, _ = self.app._latest_connected_retry_report(self.board)
+        self.assertEqual(payload["status"], "incomplete")
+        self.record("incomplete", outcome="running")
+        self.assertIsNone(self.app._latest_connected_retry_report(self.board))
+
+    def test_retry_attempts_both_independent_failures_and_keeps_both_outcomes(self):
         app = self.app
         app.config = {}
         app.verify_var = mock.Mock()
@@ -128,12 +135,86 @@ class ConnectedRetryHistoryTests(unittest.TestCase):
             run = app._start_job.call_args.args[1]
             result = run(lambda stage, percent: None)
 
-        app._execute_connected_runtime_unit.assert_called_once()
+        self.assertEqual(app._execute_connected_runtime_unit.call_count, 2)
         saved, _ = GUI.load_exact_report(result["report_path"], result["report_identity"])
         self.assertEqual(saved["status"], "failed")
         self.assertEqual(saved["summary"]["generator"]["failed"], 2)
-        self.assertEqual(saved["failures"][1], failures[1])
+        self.assertEqual([row["reason"] for row in saved["failures"]], ["still unavailable"] * 2)
         self.assertEqual(
             [entry["unit_id"] for entry in GUI.selected_failed_units(saved)],
             [unit["unit_id"] for unit in units],
         )
+
+    def test_disjoint_spm_is_written_and_same_folder_resumes_in_order(self):
+        from test_spm_generator_sync import make_master, make_target, write_spm
+
+        app = self.app
+        app.config = {"sk_only": False}
+        app.verify_var = mock.Mock()
+        app.verify_var.get.return_value = False
+        app._start_job = mock.Mock()
+        groups = []
+        targets = []
+        for directory, names in (("A", ("first", "second")), ("B", ("other",))):
+            folder = self.board / directory
+            folder.mkdir(parents=True)
+            manifest = GUI.engine.default_manifest()
+            for name in names:
+                master = name + "_01.spm"
+                child = name + "_02.spm"
+                write_spm(folder / master, make_master())
+                write_spm(folder / child, make_target())
+                GUI.engine.set_master(manifest, master)
+                GUI.engine.assign_follower(manifest, master, child, {
+                    "Leaf 2": "Leaf", "BranchBig": "Branch",
+                    "BranchSmall": None, "End 2": "End",
+                }, confirmed=True)
+                groups.append({"folder": folder, "master": master, "names": [child]})
+                targets.append(folder / child)
+            GUI.engine.save_manifest(folder, manifest)
+        scope = {"groups": groups, "cluster_rows": [], "skipped": []}
+        app.connected_board_scope = mock.Mock(return_value=scope)
+        original_transaction = GUI.engine.apply_group_transaction
+        attempted = []
+
+        def transaction(folder, master, *args, **kwargs):
+            attempted.append(master)
+            if len(attempted) == 1:
+                raise PermissionError("fixture holds first transaction")
+            return original_transaction(folder, master, *args, **kwargs)
+
+        def report(stage, percent):
+            pass
+
+        report.queue_identity = {"mode": "shared", "owner_id": "gui-window",
+                                 "sequence": 1, "job_id": "job-1"}
+        before = [p.read_bytes() for p in targets]
+        with mock.patch.object(GUI.messagebox, "askyesno", return_value=True), \
+                mock.patch.object(GUI.engine, "apply_group_transaction", side_effect=transaction), \
+                mock.patch.object(GUI, "REPORT_DIR", self.root / "reports"):
+            app.apply_connected_board()
+            first = app._start_job.call_args.args[1](report)
+            after = [p.read_bytes() for p in targets]
+            self.assertEqual(attempted, ["first_01.spm", "other_01.spm"])
+            self.assertEqual(first["status"], "partial")
+            self.assertEqual([e["outcome"] for e in first["unit_results"]],
+                             ["failed", "pending", "succeeded"])
+            self.assertEqual(first["unit_results"][1]["result"]["blocked_by_unit_ids"],
+                             [first["unit_results"][0]["unit_id"]])
+            self.assertEqual(after[:2], before[:2])
+            self.assertNotEqual(after[2], before[2])
+            self.jobs.append({
+                "id": "job-1", "sequence": 1, "terminal_at": 1, "status": "failed",
+                "last_lease": {"owner_id": "gui-window"},
+                "result": GUI.shared_queue_result(first, 1),
+            })
+            report.queue_identity = dict(report.queue_identity, sequence=2, job_id="job-2")
+            app.retry_failed_connected_units()
+            resumed = app._start_job.call_args.args[1](report)
+        self.assertEqual(attempted[2:], ["first_01.spm", "second_01.spm"])
+        self.assertEqual(resumed["status"], "ok", resumed.get("retry_invalidated"))
+        self.assertEqual(resumed["summary"]["generator"]["succeeded"], 3)
+        self.assertTrue(all(p.read_bytes() != original for p, original in zip(targets, before)))
+        self.assertEqual(targets[2].read_bytes(), after[2])
+        saved, _ = GUI.load_exact_report(resumed["report_path"], resumed["report_identity"])
+        self.assertEqual(saved["summary"], resumed["summary"])
