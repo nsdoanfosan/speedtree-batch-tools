@@ -36,6 +36,7 @@ import json
 import os
 import re
 import tempfile
+from functools import cache, partial
 from pathlib import Path
 
 from cluster_spm_pair_contract import (
@@ -1018,51 +1019,44 @@ def _manifest_search_dir(target):
     return _manifest_owner_target(target).parent
 
 
-def _candidate_specs(target, pair_identity=None):
+def _target_manifest_files(target, include_shadow_diagnostics):
+    """Enumerate the exact and diagnostic records from the same target inventory."""
+    pair_identity = proven_cluster_pair_identity(target)
     search_dir = _manifest_search_dir(target)
     target_dir = search_dir / ".atlas_leaf_speedtree_targets"
     scope_dir = search_dir / ".atlas_leaf_speedtree_scopes"
-    specs = []
-    if target_dir.is_dir():
-        specs.extend(
-            (path, "exact_per_target")
-            for path in sorted(target_dir.glob("*.json"))
-            if path.is_file()
-        )
-    if scope_dir.is_dir():
-        exact = _target_scope_paths(scope_dir, target, pair_identity)
-        specs.extend(
-            (path, "exact_target_scope")
-            for _key, path in sorted(exact.items())
-        )
+    targets = [path for path in sorted(target_dir.glob("*.json")) if path.is_file()]
+    exact = _target_scope_paths(scope_dir, target, pair_identity)
     global_path = search_dir / "speedtree_import_manifest.json"
+    candidates = [(path, "exact_per_target") for path in targets]
+    candidates.extend((path, "exact_target_scope") for _, path in sorted(exact.items()))
+    missing = []
+    if not any(target_dir / f"{stem}.json" in targets for stem in _target_stems(target, pair_identity)):
+        missing.append({"path": str(target_dir / f"{target.stem}.json"), "reason": "candidate_file_missing"})
     if global_path.is_file():
-        specs.append((global_path, "exact_global_target"))
-    return specs
+        candidates.append((global_path, "exact_global_target"))
+    else:
+        missing.append({"path": str(global_path), "reason": "candidate_file_missing"})
+    if not exact:
+        missing.append({
+            "path": str(scope_dir / f"*__{target.stem}.json"),
+            "reason": "target_scope_candidate_missing",
+        })
 
-
-def _diagnostic_specs(target, pair_identity=None):
-    search_dir = _manifest_search_dir(target)
-    scope_dir = search_dir / ".atlas_leaf_speedtree_scopes"
-    exact_keys = set()
-    if scope_dir.is_dir():
-        exact_keys = set(
-            _target_scope_paths(scope_dir, target, pair_identity)
-        )
-    rows = []
-    if scope_dir.is_dir():
-        rows.extend(
+    shadows = []
+    if include_shadow_diagnostics:
+        shadows.extend(
             (path, "scope_identity_shadow")
             for path in sorted(scope_dir.glob("*.json"))
             if path.is_file()
-            and normalized_manifest_path(path) not in exact_keys
+            and normalized_manifest_path(path) not in exact
         )
-    rows.extend(
-        (path, "legacy_material_manifest")
-        for path in sorted(search_dir.glob("speedtree_import_manifest_M_*.json"))
-        if path.is_file()
-    )
-    return rows
+        shadows.extend(
+            (path, "legacy_material_manifest")
+            for path in sorted(search_dir.glob("speedtree_import_manifest_M_*.json"))
+            if path.is_file()
+        )
+    return pair_identity, candidates, shadows, missing
 
 
 def _identity_mismatch(source_identity, *, blend, source_collection, export_scope_id):
@@ -1086,6 +1080,55 @@ def _identity_mismatch(source_identity, *, blend, source_collection, export_scop
     return None
 
 
+def _shadow_record(path, kind, owner_parent, *, read_payload):
+    payload, read_error = read_payload(path)
+    row = {
+        "path": str(path.resolve(strict=False)),
+        "kind": kind,
+        "reason": read_error or (
+            "diagnostic_only_legacy_shadow" if kind == "legacy_material_manifest"
+            else "diagnostic_only_scope_identity_shadow"
+        ),
+    }
+    if payload is not None:
+        row["declared_spm"] = str(payload.get("spm") or "")
+        row["source_identity"] = _source_identity(payload, path, target_parent=owner_parent)
+        try:
+            row["ownership_claims"] = sorted(
+                _candidate_claims(payload, row["source_identity"], kind)
+            )
+        except _GeneratorContractError as exc:
+            row["ownership_claims"] = []
+            row["ownership_contract_error"] = {"reason": exc.reason, **copy.deepcopy(exc.details)}
+    return row
+
+
+class _ManifestScanReads:
+    """Reusable reads for one folder discovery. Never retained between jobs."""
+
+    def __init__(self):
+        self.payload = cache(_read_payload)
+        self.shadow = cache(partial(_shadow_record, read_payload=self.payload))
+        self.files = cache(_target_manifest_files)
+        self.path_key = cache(normalized_manifest_path)
+        self.resolved = cache(Path.resolve)
+
+
+def folder_manifest_audit():
+    """Create a read-only resolver shared by the targets and blends of one scan."""
+    resolve = partial(resolve_atlas_manifests, diagnostic_only=True, _reads=_ManifestScanReads())
+    # Many blends share a target's ownership audit. Each blend-specific result
+    # is consumed only once, so release its projected payload after inspection.
+    ownership = cache(resolve)
+
+    def audit(target, *, expected_blend=None):
+        if expected_blend is None:
+            return ownership(target)
+        return resolve(target, expected_blend=expected_blend)
+
+    return audit
+
+
 def resolve_atlas_manifests(
     target_spm,
     *,
@@ -1095,6 +1138,7 @@ def resolve_atlas_manifests(
     require_generator_complete=False,
     diagnostic_only=False,
     include_shadow_diagnostics=True,
+    _reads=None,
 ):
     """Resolve exact Atlas records for one SPM and return auditable evidence.
 
@@ -1112,7 +1156,8 @@ def resolve_atlas_manifests(
     owner_target = _manifest_owner_target(target)
     owner_parent = owner_target.parent
     target_key = normalized_manifest_path(owner_target)
-    pair_identity = proven_cluster_pair_identity(owner_target)
+    files = _reads.files if _reads is not None else _target_manifest_files
+    pair_identity, candidates, shadows, missing = files(owner_target, include_shadow_diagnostics)
     identity_keys = {target_key}
     legacy_identity_key = None
     if pair_identity:
@@ -1132,7 +1177,7 @@ def resolve_atlas_manifests(
         "rejected": [],
         "shadowed": [],
         "conflicting": [],
-        "missing": [],
+        "missing": list(missing),
     }
     if pair_identity:
         resolution["cluster_pair_identity"] = {
@@ -1141,34 +1186,15 @@ def resolve_atlas_manifests(
             "receipt_path": str(pair_identity["receipt_path"]),
         }
 
-    target_dir = owner_parent / ".atlas_leaf_speedtree_targets"
-    target_stems = _target_stems(owner_target, pair_identity)
-    if not any((target_dir / f"{stem}.json").is_file() for stem in target_stems):
-        resolution["missing"].append({
-            "path": str(target_dir / f"{owner_target.stem}.json"),
-            "reason": "candidate_file_missing",
-        })
-    global_path = owner_parent / "speedtree_import_manifest.json"
-    if not global_path.is_file():
-        resolution["missing"].append({
-            "path": str(global_path),
-            "reason": "candidate_file_missing",
-        })
-    scope_dir = owner_parent / ".atlas_leaf_speedtree_scopes"
-    if not scope_dir.is_dir() or not _target_scope_paths(
-        scope_dir, owner_target, pair_identity
-    ):
-        resolution["missing"].append({
-            "path": str(scope_dir / f"*__{owner_target.stem}.json"),
-            "reason": "target_scope_candidate_missing",
-        })
-
     valid = []
     fatal = []
-    for path, kind in _candidate_specs(owner_target, pair_identity):
-        payload, read_error = _read_payload(path)
+    read_payload = _reads.payload if _reads is not None else _read_payload
+    path_key = _reads.path_key if _reads is not None else normalized_manifest_path
+    resolved = _reads.resolved if _reads is not None else Path.resolve
+    for path, kind in candidates:
+        payload, read_error = read_payload(path)
         base = {
-            "path": str(path.resolve(strict=False)),
+            "path": str(resolved(path, strict=False)),
             "kind": kind,
             "precedence": KIND_PRECEDENCE[kind],
         }
@@ -1185,7 +1211,7 @@ def resolve_atlas_manifests(
                 "reason": "missing_spm_identity",
             })
             continue
-        declared_key = normalized_manifest_path(
+        declared_key = path_key(
             declared_spm,
             relative_to=owner_parent,
         )
@@ -1281,41 +1307,9 @@ def resolve_atlas_manifests(
             "_identity_rank": identity_rank,
         })
 
-    if include_shadow_diagnostics:
-        for path, kind in _diagnostic_specs(owner_target, pair_identity):
-            payload, read_error = _read_payload(path)
-            row = {
-                "path": str(path.resolve(strict=False)),
-                "kind": kind,
-                "reason": (
-                    read_error
-                    or "diagnostic_only_legacy_shadow"
-                    if kind == "legacy_material_manifest"
-                    else read_error or "diagnostic_only_scope_identity_shadow"
-                ),
-            }
-            if payload is not None:
-                row["declared_spm"] = str(payload.get("spm") or "")
-                row["source_identity"] = _source_identity(
-                    payload,
-                    path,
-                    target_parent=owner_parent,
-                )
-                try:
-                    row["ownership_claims"] = sorted(
-                        _candidate_claims(
-                            payload,
-                            row["source_identity"],
-                            kind,
-                        )
-                    )
-                except _GeneratorContractError as exc:
-                    row["ownership_claims"] = []
-                    row["ownership_contract_error"] = {
-                        "reason": exc.reason,
-                        **copy.deepcopy(exc.details),
-                    }
-            resolution["shadowed"].append(row)
+    read_shadow = _reads.shadow if _reads is not None else partial(_shadow_record, read_payload=read_payload)
+    for path, kind in shadows:
+        resolution["shadowed"].append(read_shadow(path, kind, owner_parent))
 
     if fatal and not diagnostic_only:
         evidence = resolution_evidence(resolution)

@@ -596,7 +596,7 @@ class App:
             top,
             text="SK_ SPM만 보기",
             variable=self.sk_only_var,
-            command=self.refresh,
+            command=lambda: self.refresh(fast=True),
         ).pack(side="left", padx=12)
 
         relation = ttk.LabelFrame(self.root, text="계보 설정", padding=7)
@@ -1023,8 +1023,7 @@ class App:
         folder = filedialog.askdirectory(initialdir=self.root_var.get() or str(Path.home()))
         if folder:
             self.root_var.set(folder)
-            self.persist_config()
-            self.refresh()
+            self.refresh(fast=True)
 
     def refresh(self, reveal=None, *, fast=False):
         self.persist_config()
@@ -1065,6 +1064,7 @@ class App:
                 board_root,
                 sk_only=sk_only,
                 verify_physical=verify_physical,
+                registry_only=fast,
                 progress_callback=scan_report,
             )
             render_analysis = None
@@ -1152,6 +1152,7 @@ class App:
                 targets,
                 sk_only=sk_only,
                 verify_physical=False,
+                registry_only=True,
                 progress_callback=report,
             )
 
@@ -1494,7 +1495,9 @@ class App:
                         str(target.get("material"))
                         for target in targets if target.get("material")
                     })
-                    material_text = ", ".join(material_names) or "원본 M_ 재료"
+                    material_text = ", ".join(material_names) or (
+                        "재질 미검사" if blend_row.get("registry_only") else "원본 M_ 재료"
+                    )
                     source_spm = Path(blend_row["source_spm"])
                     canonical_spm = Path(
                         blend_row.get("canonical_spm") or (
@@ -1548,13 +1551,15 @@ class App:
                         "on_count": on_count,
                         "all_synced": all_synced,
                         "refresh_required_count": refresh_required_count,
+                        "registry_only": blend_row.get("registry_only", False),
                         "refresh_reasons": refresh_reasons,
                         "material": material_text,
                     }
-        try:
-            save_analysis_cache(self.signature_cache, self.analysis_cache)
-        except OSError:
-            pass
+        if not fast:
+            try:
+                save_analysis_cache(self.signature_cache, self.analysis_cache)
+            except OSError:
+                pass
 
     def selected_items(self):
         return [self.item_meta[iid] for iid in self.tree.selection()
@@ -1624,8 +1629,10 @@ class App:
                     f"canonical Cluster SPM: {relation['canonical_spm']}",
                     f"legacy mirror (읽기 전용): {relation['mirror_spm']}",
                     f"대상: 폴더 직하 SK_*.spm {relation.get('target_count', 0)}개 전체",
-                    f"현재 적용: {relation.get('on_count', 0)}/{relation.get('target_count', 0)}",
+                    f"등록된 대상: {relation.get('on_count', 0)}/{relation.get('target_count', 0)}",
                     (
+                        "적용 상태 미검사 · ‘폴더 다시 검사’에서 확인"
+                        if relation.get("registry_only") else
                         f"갱신 필요: {relation.get('refresh_required_count', 0)}개"
                         + (f" · {refresh_text}" if refresh_text else "")
                     ),
@@ -2294,6 +2301,7 @@ class App:
                     runtime_folders,
                     sk_only=bool(job_config.get("sk_only", True)),
                     verify_physical=False,
+                    registry_only=True,
                 )
                 runtime_scope = self._connected_scope_from_board(
                     runtime_board
@@ -2836,7 +2844,7 @@ class App:
     def _show_connected_result(self, result, *, retry=False):
         """Render partial distinctly and keep exact counts/report visible."""
 
-        self.refresh()
+        self.refresh(fast=True)
         summary = legacy_or_current_summary(result)
         generator = summary["generator"]
         cluster = summary["cluster"]
@@ -2964,6 +2972,7 @@ class App:
                 Path(board_root),
                 sk_only=bool(job_config.get("sk_only", True)),
                 verify_physical=False,
+                registry_only=True,
             )
             runtime_scope = self._connected_scope_from_board(runtime_board)
             runtime_groups = runtime_scope["groups"]
@@ -3283,7 +3292,7 @@ class App:
             self._show_connected_result(result)
 
         def cancelled(exc):
-            self.refresh()
+            self.refresh(fast=True)
             payload = getattr(exc, "report_payload", {}) or {}
             summary = legacy_or_current_summary(payload)
             report_path = getattr(exc, "report_path", None) or payload.get(
@@ -3456,6 +3465,7 @@ class App:
                 Path(board_root),
                 sk_only=bool(job_config.get("sk_only", True)),
                 verify_physical=False,
+                registry_only=True,
             )
             runtime_scope = self._connected_scope_from_board(runtime_board)
             runtime_groups = runtime_scope["groups"]
@@ -3749,6 +3759,7 @@ class App:
                         Path(board_root),
                         sk_only=bool(job_config.get("sk_only", True)),
                         verify_physical=False,
+                        registry_only=True,
                     )
                     post_scope = self._connected_scope_from_board(post_board)
                     post_units = connected_unit_records(
@@ -3854,7 +3865,7 @@ class App:
         def cancelled(exc):
             payload = getattr(exc, "report_payload", {}) or {}
             summary = legacy_or_current_summary(payload)
-            self.refresh()
+            self.refresh(fast=True)
             self._show_job_info(
                 "연결 실패 단위 재시도 취소됨",
                 f"상태: {self._cancel_state_label(exc.termination_state)}\n"

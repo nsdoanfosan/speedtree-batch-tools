@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import atlas_manifest_resolver
 import cluster_blend_sync as cluster_sync
 from atlas_target_registry import save_target_registry
 from cluster_atlas_source_index import (
@@ -221,6 +222,99 @@ def write_material_spm(path, material, material_id, mesh_ids):
 
 
 class ClusterBlendSyncTests(unittest.TestCase):
+    def test_each_blend_and_target_is_read_once_per_scan_and_again_after_an_edit(self):
+        from pcg_st9_texture_batch import pcg_texture_audit as audit
+
+        with tempfile.TemporaryDirectory() as directory:
+            owner = Path(directory)
+            cluster = owner / "Cluster"
+            cluster.mkdir()
+            blends = [cluster / f"SK_branch_{i}.blend" for i in (1, 2)]
+            targets = [owner / f"SK_tree_{i}.spm" for i in (1, 2)]
+            for target in targets:
+                write_material_spm(target, "M_branch", 8, [10])
+            for blend in blends:
+                blend.write_bytes(b"blend")
+                source = blend.with_suffix(".spm")
+                write_material_spm(source, "M_branch", 8, [10])
+                save_target_registry(blend, targets)
+                write_capture_manifest(blend, "capture")
+                for target in targets:
+                    path = write_scope_manifest(
+                        blend, target, canonical_spm=source, capture_contract_sha256="capture",
+                        material_groups=[{"material": "M_branch", "material_id": 8, "mesh_ids": [10]}],
+                    )
+                    path.rename(path.with_name(f"{blend.stem}__{target.stem}.json"))
+
+            with mock.patch.object(
+                cluster_sync, "inspect_normalization_source_identity", wraps=cluster_sync.inspect_normalization_source_identity,
+            ) as sources, mock.patch.object(
+                audit, "extract_material_image_refs", wraps=audit.extract_material_image_refs,
+            ) as materials:
+                first = cluster_sync.discover_cluster_blend_relations(owner)
+                self.assertCountEqual([call.args[0] for call in sources.call_args_list], blends)
+                self.assertCountEqual([call.args[0] for call in materials.call_args_list], targets)
+                self.assertTrue(all(t["status"] == "synced" for b in first for t in b["targets"]))
+                first[0]["targets"][0]["source_content_identity"]["refresh_reasons"].append("local edit")
+                self.assertEqual(first[0]["targets"][1]["source_content_identity"]["refresh_reasons"], [])
+
+                blends[0].write_bytes(b"edited")
+                write_material_spm(targets[1], "M_branch", 8, [11])
+                second = cluster_sync.discover_cluster_blend_relations(owner)
+                self.assertEqual(sources.call_count, 4)
+                self.assertEqual(materials.call_count, 4)
+                self.assertTrue(all(t["status"] == "refresh_required" for t in second[0]["targets"]))
+                self.assertEqual(second[1]["targets"][0]["status"], "synced")
+                self.assertIn("target_scope_changed", second[1]["targets"][1]["refresh_reasons"])
+                live = cluster_sync.inspect_cluster_relation_current_state(blends[1], targets, auto_normalize=False)
+                self.assertFalse(live["current"])
+                self.assertIn("target_scope_changed", live["refresh_reasons"])
+
+    def test_folder_audit_reads_each_manifest_once_and_refreshes_on_rescan(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            owner = Path(temporary)
+            cluster = owner / "Cluster"
+            cluster.mkdir()
+            targets = [owner / f"SK_tree_{n}.spm" for n in ("01", "02")]
+            blends = [cluster / f"SK_branch_{n}.blend" for n in ("01", "02")]
+            for target in targets:
+                target.write_bytes(b"tree")
+            for blend in blends:
+                blend.write_bytes(b"blend")
+                blend.with_suffix(".spm").write_bytes(b"source")
+                save_target_registry(blend, targets)
+            first, second = [
+                write_scope_manifest(blends[0], target) for target in targets
+            ]
+            legacy = owner / "speedtree_import_manifest_M_old.json"
+            legacy.write_text("{", encoding="utf-8")
+
+            def verified_scan(expected_reads):
+                with mock.patch.object(cluster_sync, "folder_manifest_audit", return_value=None):
+                    uncached = discover_cluster_blend_relations(owner, verify_physical=False)
+                with mock.patch.object(
+                    atlas_manifest_resolver, "_read_payload", wraps=atlas_manifest_resolver._read_payload
+                ) as reads:
+                    rows = discover_cluster_blend_relations(owner, verify_physical=False)
+                self.assertEqual(rows, uncached)
+                self.assertCountEqual([call.args[0] for call in reads.call_args_list], expected_reads)
+                return rows
+
+            verified_scan([first, second, legacy])
+            second.unlink()
+            write_scope_manifest(blends[0], targets[0], complete=False, material="M_new")
+            new = owner / "speedtree_import_manifest.json"
+            new.write_text(json.dumps({
+                "spm": str(targets[1]), "blend_file": str(blends[1]),
+                "generator_connection": {"complete": True}, "material": "M_added",
+            }), encoding="utf-8")
+            changed = verified_scan([first, new, legacy])
+            first_targets, second_targets = [row["targets"] for row in changed]
+            self.assertEqual(first_targets[0]["status"], "attention")
+            self.assertEqual(first_targets[0]["material"], "M_new")
+            self.assertEqual(first_targets[1]["status"], "pending")
+            self.assertEqual(second_targets[1]["material"], "M_added")
+
     def test_cluster_consumers_exclude_backup_registry_targets(self):
         with tempfile.TemporaryDirectory() as temporary:
             owner = Path(temporary) / "Tree_backup_habitat"

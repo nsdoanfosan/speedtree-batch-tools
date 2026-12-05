@@ -289,6 +289,7 @@ def exact_runtime_scope(
             board_root,
             sk_only=bool(cfg.get("sk_only", True)),
             verify_physical=False,
+            registry_only=True,
         )
         scope = module.App._connected_scope_from_board(board)
     sealed_cluster_rows = _sealed_cluster_relation_rows(
