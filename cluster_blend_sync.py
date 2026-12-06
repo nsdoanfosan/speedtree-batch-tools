@@ -13,6 +13,7 @@ contract recorded by their most recent Atlas scope manifest.
 
 from __future__ import annotations
 
+import copy
 import gzip
 import hashlib
 import json
@@ -24,6 +25,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from process_lifecycle import owned_run
@@ -36,6 +38,7 @@ from atlas_target_registry import (
 )
 from atlas_manifest_resolver import (
     AtlasManifestResolutionError,
+    folder_manifest_audit,
     resolution_evidence,
     resolve_atlas_manifests,
 )
@@ -129,7 +132,7 @@ def normalized_path_key(path):
 def _is_live_file(path, suffix):
     path = Path(path)
     if suffix.casefold() == ".spm":
-        return is_live_spm(path)
+        return path.suffix.casefold() == ".spm" and is_live_spm(path)
     name = path.name.casefold()
     return (
         path.is_file()
@@ -144,7 +147,7 @@ def cluster_folder(owner_folder):
     owner = Path(owner_folder).expanduser().absolute()
     matches = [
         child for child in owner.iterdir()
-        if child.is_dir() and child.name.casefold() == "cluster"
+        if child.name.casefold() == "cluster" and child.is_dir()
     ] if owner.is_dir() else []
     if len(matches) > 1:
         raise ClusterBlendSyncError(
@@ -161,8 +164,8 @@ def owner_sk_spms(owner_folder):
     return sorted(
         (
             path for path in owner.iterdir()
-            if _is_live_file(path, ".spm")
-            and path.name.casefold().startswith("sk_")
+            if path.name.casefold().startswith("sk_")
+            and _is_live_file(path, ".spm")
         ),
         key=lambda path: path.name.casefold(),
     )
@@ -1073,7 +1076,7 @@ def _recorded_source_fbx_rows(receipt):
     return list(rows.values())
 
 
-def _target_scope_refresh_reasons(payload, target_spm):
+def _target_scope_refresh_reasons(payload, target_spm, *, validation_cache=None):
     """Compare a scope receipt with the material/mesh registry it committed."""
     try:
         from pcg_st9_texture_batch import pcg_texture_audit as audit
@@ -1081,7 +1084,11 @@ def _target_scope_refresh_reasons(payload, target_spm):
         import pcg_texture_audit as audit
 
     adoption = payload.get("source_material_adoption") or {}
-    target_rows = audit.extract_material_image_refs(target_spm)
+    target_rows = _validation_cache_value(
+        validation_cache,
+        ("target_material_rows", normalized_path_key(target_spm)),
+        lambda: audit.extract_material_image_refs(target_spm),
+    )
     reasons = []
     for group in payload.get("material_groups") or ():
         material = str(group.get("material") or "")
@@ -1130,7 +1137,11 @@ def _physical_refresh_state(
         }
 
     reasons = []
-    source_content_identity = inspect_normalization_source_identity(blend)
+    source_content_identity = _validation_cache_value(
+        validation_cache,
+        ("normalization_source_identity", normalized_path_key(blend)),
+        lambda: inspect_normalization_source_identity(blend),
+    )
     reasons.extend(source_content_identity.get("refresh_reasons") or ())
     canonical = Path(canonical_spm).expanduser().absolute()
     recorded_source_rows = _recorded_source_spm_rows(receipt, canonical)
@@ -1240,7 +1251,7 @@ def _physical_refresh_state(
         "capture_contract_sha256": capture["contract_sha256"],
         "recorded_capture_contract_sha256": recorded_capture_sha256,
         "source_fbx_artifacts": recorded_fbx_rows,
-        "source_content_identity": source_content_identity,
+        "source_content_identity": copy.deepcopy(source_content_identity),
     }
 
 
@@ -1267,7 +1278,7 @@ def _refresh_reason_summary(reasons):
     }
 
 
-def _matching_scope_manifest(blend, target_spm):
+def _matching_scope_manifest(blend, target_spm, manifest_audit=None):
     """Return read-only Atlas evidence for this blend/target.
 
     Provider metadata disagreement can revoke authority to rewrite a manifest,
@@ -1277,20 +1288,15 @@ def _matching_scope_manifest(blend, target_spm):
     """
     blend = Path(blend).expanduser().absolute()
     target = Path(target_spm).expanduser().absolute()
+    if manifest_audit is None:
+        manifest_audit = partial(resolve_atlas_manifests, diagnostic_only=True)
     try:
         # Resolve ownership before applying the caller's Provider filter.  The
         # filter is useful for selecting the exact live payload to inspect, but
         # it must not hide another claimant and thereby recreate write
         # authority for the preferred Provider.
-        ownership_resolution = resolve_atlas_manifests(
-            target,
-            diagnostic_only=True,
-        )
-        resolution = resolve_atlas_manifests(
-            target,
-            expected_blend=blend,
-            diagnostic_only=True,
-        )
+        ownership_resolution = manifest_audit(target)
+        resolution = manifest_audit(target, expected_blend=blend)
     except AtlasManifestResolutionError as exc:
         raise ClusterBlendSyncError(str(exc)) from exc
     selected = resolution["selected"]
@@ -1317,6 +1323,7 @@ def inspect_cluster_target(
     canonical_spm=None,
     verify_physical=True,
     validation_cache=None,
+    manifest_audit=None,
 ):
     target = Path(target_spm).expanduser().absolute()
     if not relation_on:
@@ -1333,7 +1340,7 @@ def inspect_cluster_target(
             "material": None,
             "manifest": None,
         }
-    match = _matching_scope_manifest(blend, target)
+    match = _matching_scope_manifest(blend, target, manifest_audit)
     if match is None:
         return {
             "status": "pending",
@@ -1359,7 +1366,9 @@ def inspect_cluster_target(
             blend,
             validation_cache=validation_cache,
         )
-        for reason in _target_scope_refresh_reasons(payload, target):
+        for reason in _target_scope_refresh_reasons(
+            payload, target, validation_cache=validation_cache
+        ):
             if reason not in refresh["refresh_reasons"]:
                 refresh["refresh_reasons"].append(reason)
         refresh["refresh_required"] = bool(refresh["refresh_reasons"])
@@ -1410,19 +1419,25 @@ def discover_cluster_blend_relations(
     *,
     verify_physical=True,
     validation_cache=None,
+    registry_only=False,
 ):
     """Discover normalized Cluster blends and their owner-folder ON/OFF state.
 
     The target rows remain available as audit evidence for Blender/PCG, but the
     user-facing relationship is one state per blend across the complete set of
-    owner-folder ``SK_*.spm`` files.
+    owner-folder ``SK_*.spm`` files. In registry-only mode the returned rows
+    describe membership; Atlas and physical evidence are read by an audit.
     """
     owner = Path(owner_folder).expanduser().absolute()
-    if validation_cache is None:
+    sources = cluster_authoring_sources(owner)
+    if not sources:
+        return []
+    if not registry_only and validation_cache is None:
         validation_cache = RelationValidationCache()
     targets = owner_sk_spms(owner)
+    manifest_audit = None if registry_only else folder_manifest_audit()
     rows = []
-    for source in cluster_authoring_sources(owner):
+    for source in sources:
         pair = resolve_cluster_spm_pair(source)
         canonical = Path(pair["canonical_spm"]).expanduser().absolute()
         mirror = Path(pair["mirror_spm"]).expanduser().absolute()
@@ -1452,19 +1467,30 @@ def discover_cluster_blend_relations(
         relation_rows = []
         for key, target in candidate_by_key.items():
             relation_on = key in registered_by_key
-            state = inspect_cluster_target(
-                blend,
-                target,
-                relation_on,
-                canonical_spm=canonical,
-                verify_physical=verify_physical,
-                validation_cache=validation_cache,
-            )
+            exists = target.is_file()
+            if registry_only:
+                status = "off"
+                if relation_on:
+                    status = "registered" if exists else "missing"
+                state = {
+                    "status": status,
+                    "refresh_deferred": relation_on and exists,
+                }
+            else:
+                state = inspect_cluster_target(
+                    blend,
+                    target,
+                    relation_on,
+                    canonical_spm=canonical,
+                    verify_physical=verify_physical,
+                    validation_cache=validation_cache,
+                    manifest_audit=manifest_audit,
+                )
             relation_rows.append({
                 "target_spm": target,
                 "relation_on": relation_on,
                 "owner_target": target.parent == owner,
-                "exists": target.is_file(),
+                "exists": exists,
                 **state,
             })
         owner_relations = [
@@ -1494,6 +1520,7 @@ def discover_cluster_blend_relations(
             "registry_path": registry_path_for_blend(blend),
             "registry_managed": registry is not None,
             "registry_error": registry_error,
+            **({"registry_only": True} if registry_only else {}),
             "folder_relation": folder_relation,
             "owner_target_count": len(owner_relations),
             "owner_on_count": on_count,

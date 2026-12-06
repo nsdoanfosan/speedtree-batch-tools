@@ -32,6 +32,7 @@ from atlas_manifest_resolver import (
     generator_binding_ownership_fingerprint,
     generator_slot_creation_provenance_fingerprint,
 )
+from atlas_target_registry import save_target_registry
 from speedtree_legacy_cluster_contract import (
     LEGACY_CLUSTER_MARKER_VALUES,
     RECEIPT_KIND,
@@ -430,7 +431,39 @@ class GeneratorSyncTests(unittest.TestCase):
                 )
 
             self.assertEqual([Path(row["folder"]) for row in board], [owner])
-            discover.assert_any_call(owner, verify_physical=False)
+            discover.assert_any_call(owner, verify_physical=False, registry_only=False)
+
+    def test_registry_only_board_reads_current_membership_without_opening_atlas_or_spms(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            owner = root / "Tree_elm"
+            cluster = owner / "Cluster"
+            cluster.mkdir(parents=True)
+            source = cluster / "SK_branch.spm"
+            blend = source.with_suffix(".blend")
+            first, second = (owner / name for name in ("SK_elm_01.spm", "SK_elm_02.spm"))
+            for path in (source, blend, first, second):
+                path.touch()
+            manifest = sync.default_manifest()
+            sync.set_master(manifest, first.name)
+            sync.save_manifest(owner, manifest)
+
+            with mock.patch("cluster_blend_sync.inspect_cluster_target") as audit, mock.patch.object(
+                sync.SPMDocument, "from_path"
+            ) as parse:
+                for members, state in (([first], "partial"), ([first, second], "on"), ([], "off")):
+                    save_target_registry(blend, members)
+                    board = sync.scan_tree_folders(root, sk_only=True, registry_only=True)
+                    self.assertEqual(board[0]["manifest"], manifest)
+                    row, = board[0]["cluster_blends"]
+                    self.assertEqual(row["folder_relation"], state)
+                    self.assertEqual(row["owner_on_count"], len(members))
+                    self.assertEqual(
+                        [r["target_spm"] for r in row["targets"] if r["relation_on"]],
+                        [str(path) for path in members],
+                    )
+                audit.assert_not_called()
+                parse.assert_not_called()
 
     def test_scan_reports_folder_progress_without_changing_results(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2365,6 +2398,18 @@ class GeneratorSyncTests(unittest.TestCase):
             next_plan = sync.build_sync_plan(master, target, follower["base_map"])
             self.assertFalse(next_plan.added_base_mappings)
             self.assertFalse(next_plan.mapping_required)
+
+    def test_prefix_stops_at_links_closing_tag_split_across_chunks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "large.spm"
+            # Split the closing tag after "</Li", measured in decoded characters.
+            start = "<SpeedTree>한글<Generators></Generators><Links>"
+            expected = start.ljust(2 * 1024 * 1024 - 4) + "</Links>"
+            raw = (expected + "<Nodes>later</Nodes></SpeedTree>").encode("utf-8")
+            for compressed in (False, True):
+                with self.subTest(compressed=compressed):
+                    path.write_bytes(gzip.compress(raw) if compressed else raw)
+                    self.assertEqual(sync.read_spm_prefix(path), expected)
 
     def test_tree_only_target_without_links_accepts_all_master_bases(self):
         with tempfile.TemporaryDirectory() as temp:

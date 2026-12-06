@@ -269,21 +269,26 @@ def _unit_resource_sets(unit: Mapping[str, Any]) -> dict:
     return {"read": unique(read_set), "write": unique(write_set)}
 
 
-def _resources_intersect(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
-    left_path = _path_key(left["path"])
-    right_path = _path_key(right["path"])
+def _paths_intersect(left_kind, left_path, right_kind, right_path):
     if left_path == right_path:
         return True
     separator = os.sep.casefold()
-    if left.get("kind") == "tree" and right_path.startswith(
+    if left_kind == "tree" and right_path.startswith(
         left_path.rstrip(separator) + separator
     ):
         return True
-    if right.get("kind") == "tree" and left_path.startswith(
+    if right_kind == "tree" and left_path.startswith(
         right_path.rstrip(separator) + separator
     ):
         return True
     return False
+
+
+def _resources_intersect(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    return _paths_intersect(
+        left.get("kind"), _path_key(left["path"]),
+        right.get("kind"), _path_key(right["path"]),
+    )
 
 
 def _is_spm(resource):
@@ -323,13 +328,45 @@ def _physical_spm_overlap(left, right, cache):
     return False
 
 
+def _intersecting_pairs(left_resources, right_resources, physical_cache=None):
+    # File pairs can only overlap by exact path or by physical SPM identity.
+    # Keep trees as candidates on either side, including paths under an alias.
+    rows = []
+    by_path = {}
+    trees = []
+    spms = []
+    for index, right in enumerate(right_resources):
+        key = _path_key(right["path"])
+        rows.append((right, key))
+        by_path.setdefault(key, []).append(index)
+        if right.get("kind") == "tree":
+            trees.append(index)
+        elif physical_cache is not None and _is_spm(right):
+            spms.append(index)
+
+    for left in left_resources:
+        key = _path_key(left["path"])
+        if left.get("kind") == "tree":
+            indices = range(len(rows))
+        else:
+            candidates = set(by_path.get(key, ()))
+            candidates.update(trees)
+            if physical_cache is not None and _is_spm(left):
+                candidates.update(spms)
+            indices = sorted(candidates)
+        for index in indices:
+            right, right_key = rows[index]
+            if _paths_intersect(left.get("kind"), key, right.get("kind"), right_key):
+                yield left, right
+            elif physical_cache is not None and _physical_spm_overlap(left, right, physical_cache):
+                yield left, right
+
+
 def _overlapping_resources(left_sets, right_sets, physical_cache=None):
     for left_mode, right_mode in (("write", "read"), ("write", "write"), ("read", "write")):
-        for left in left_sets.get(left_mode) or ():
-            for right in right_sets.get(right_mode) or ():
-                if (_resources_intersect(left, right)
-                        or (physical_cache is not None and _physical_spm_overlap(left, right, physical_cache))):
-                    yield left, right
+        yield from _intersecting_pairs(
+            left_sets.get(left_mode) or (), right_sets.get(right_mode) or (), physical_cache,
+        )
 
 
 def blocking_predecessors(unit, unavailable, *, released_manifest_only=(), retained=()):
@@ -1089,11 +1126,7 @@ def rebase_authorized_dependency_identities(
             *(resource_sets.get("read") or ()),
             *(resource_sets.get("write") or ()),
         )
-        if any(
-            _resources_intersect(write, resource)
-            for write in writes
-            for resource in owned
-        ):
+        if any(_intersecting_pairs(writes, owned)):
             affected.append(unit)
     if not affected:
         return {}

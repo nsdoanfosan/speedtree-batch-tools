@@ -1678,6 +1678,31 @@ class ConnectedRunContractTests(unittest.TestCase):
                     units[3], [owner_unit], released_manifest_only=[ids[owner]]
                 ), [])
 
+    def test_overlap_indexes_unrelated_files_once_per_resource_list(self):
+        import connected_run as contract
+
+        with tempfile.TemporaryDirectory() as tmp:
+            owner = Path(tmp)
+            def file(name):
+                return {"kind": "file", "path": str(owner / name)}
+
+            first = [file(f"left/{i}.fbx") for i in range(40)]
+            second = [file(f"right/{i}.fbx") for i in range(40)]
+            shared = file("shared.json")
+            child = file("meshes/tree.fbx")
+            tree = {"kind": "tree", "path": str(owner / "meshes")}
+            first.extend((shared, child))
+            second.extend((tree, shared))
+            units = [
+                {"unit_id": name, "resource_sets": {"write": rows, "read": rows}}
+                for name, rows in (("a", first), ("b", second))
+            ]
+            with mock.patch.object(contract, "_path_key", wraps=contract._path_key) as path_key:
+                graph = contract.unit_overlap_graph(units, physical_spms=True)
+            self.assertEqual(len(graph), 1)
+            self.assertCountEqual(graph[0]["resources"], [shared["path"], child["path"], tree["path"]])
+            self.assertLess(path_key.call_count, 4 * (len(first) + len(second)))
+
     def test_cross_folder_hardlink_blocks_generator_and_cluster_writers(self):
         import connected_run as contract
 

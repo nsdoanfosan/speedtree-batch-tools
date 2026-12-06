@@ -129,6 +129,7 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
                 Path(r"D:\Trees"),
                 sk_only=True,
                 verify_physical=False,
+                registry_only=True,
                 progress_callback=mock.ANY,
             )
             scan.call_args.kwargs["progress_callback"]("first folder", 10)
@@ -1099,7 +1100,7 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
         self.assertEqual(cluster_unit["outcome"], "pending")
         self.assertEqual(cluster_unit["result"]["blocked_by_unit_ids"],
                          [captured["unit_results"][0]["unit_id"]])
-        app.refresh.assert_called_once()
+        app.refresh.assert_called_once_with(fast=True)
         self.assertIn(
             "실패 1",
             app.status_var.set.call_args.args[0],
@@ -1553,6 +1554,7 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
             owner,
             sk_only=True,
             verify_physical=False,
+            registry_only=True,
         )
         refresh.assert_not_called()
         self.assertEqual(
@@ -1705,10 +1707,12 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
                 *,
                 sk_only,
                 verify_physical,
+                registry_only,
                 progress_callback,
             ):
                 self.assertTrue(sk_only)
                 self.assertTrue(verify_physical)
+                self.assertFalse(registry_only)
                 worker_thread_ids.append(threading.get_ident())
                 progress_callback("폴더 검사 1/2 · Tree_elm", 10)
                 entered.set()
@@ -2143,7 +2147,7 @@ class GeneratorSyncGuiCacheTests(unittest.TestCase):
             stale_board = [{"folder": "stale", "spms": [], "cluster_blends": []}]
             fresh_board = [{"folder": "fresh", "spms": [], "cluster_blends": []}]
 
-            def scan_side_effect(_root, *, sk_only, verify_physical, progress_callback):
+            def scan_side_effect(_root, *, sk_only, verify_physical, registry_only, progress_callback):
                 if not first_entered.is_set():
                     first_entered.set()
                     release_first.wait(2)

@@ -364,10 +364,7 @@ class ExactTargetBackendTests(unittest.TestCase):
                 "skipped": [],
             }
 
-            class Engine:
-                @staticmethod
-                def scan_tree_folders(*_args, **_kwargs):
-                    return ["board"]
+            engine = SimpleNamespace(scan_tree_folders=mock.Mock(return_value=["board"]))
 
             class App:
                 @staticmethod
@@ -375,7 +372,7 @@ class ExactTargetBackendTests(unittest.TestCase):
                     return scope
 
             module = SimpleNamespace(
-                engine=Engine(),
+                engine=engine,
                 App=App,
                 load_config=lambda: {"tree_root": str(root), "sk_only": True},
             )
@@ -389,6 +386,9 @@ class ExactTargetBackendTests(unittest.TestCase):
                     )
                 )
 
+            engine.scan_tree_folders.assert_called_once_with(
+                root, sk_only=True, verify_physical=False, registry_only=True,
+            )
             self.assertEqual(groups[0]["names"], [follower.name])
             self.assertEqual(rows[0]["on_target_spms"], [cluster_target])
             self.assertNotIn(sibling.name, groups[0]["names"])

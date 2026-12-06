@@ -248,17 +248,23 @@ def read_spm_prefix(path: Path) -> str:
         compressed = probe.read(2) == b"\x1f\x8b"
     opener = gzip.open if compressed else open
     chunks: list[str] = []
+    closing_tag = "</Links>"
+    tail = ""
     with opener(path, "rt", encoding="utf-8", errors="strict", newline="") as handle:
         while True:
             chunk = handle.read(1024 * 1024)
             if not chunk:
                 break
-            chunks.append(chunk)
-            joined = "".join(chunks)
-            end = joined.find("</Links>")
+            # Include just enough of the previous chunk for a split closing tag.
+            window = tail + chunk
+            end = window.find(closing_tag)
             if end >= 0:
-                return joined[: end + len("</Links>")]
-    if chunks and "</Generators>" in joined:
+                chunks.append(chunk[:end + len(closing_tag) - len(tail)])
+                return "".join(chunks)
+            chunks.append(chunk)
+            tail = window[-(len(closing_tag) - 1):]
+    joined = "".join(chunks)
+    if "</Generators>" in joined:
         # A valid empty SpeedTree model may contain only a Tree generator and
         # omit the Links section entirely.
         return joined
@@ -425,13 +431,14 @@ def _copy_verified_backup(path, backup, expected):
         raise _conflict(path, expected, observed, "backup")
 
 
-def _section_match(text: str, tag: str):
+def _section_match(text: str, tag: str, *, start=None):
     if tag == "Generators":
         # Paired form deliberately ignores nested <Generators/> entries used
         # inside Force/Extra data before the real top-level section.
         return SECTION_RE[tag].search(text)
-    generators = SECTION_RE["Generators"].search(text)
-    start = generators.end() if generators else 0
+    if start is None:
+        generators = SECTION_RE["Generators"].search(text)
+        start = generators.end() if generators else 0
     paired = SECTION_RE[tag].search(text, start)
     self_closing = SELF_CLOSING_SECTION_RE[tag].search(text, start)
     matches = [item for item in (paired, self_closing) if item is not None]
@@ -1061,7 +1068,6 @@ class SPMDocument:
         self.compressed = compressed
         self.full = full
         self.source_fingerprint = source_fingerprint
-        self.links_missing = _section_match(text, "Links") is None
         self.asset_names_by_id: dict[str, dict[str, str]] = {
             "Material_v8": {}, "Mesh": {},
         }
@@ -1304,10 +1310,15 @@ class SPMDocument:
                 }
         if full:
             self._index_assets(text)
+        generators = _section_match(text, "Generators")
+        if generators is None:
+            raise SyncError("SPM에서 Generators 섹션을 찾지 못했습니다")
+        links = _section_match(text, "Links", start=generators.end())
+        self.links_missing = links is None
         try:
-            self.generators_element = ET.fromstring(extract_section(text, "Generators"))
-            self.links_element = ET.fromstring(
-                "<Links />" if self.links_missing else extract_section(text, "Links")
+            self.generators_element = ET.fromstring(generators.group(0))
+            self.links_element = (
+                ET.fromstring(links.group(0)) if links is not None else ET.Element("Links")
             )
         except ET.ParseError as exc:
             raise SyncError(f"Generator/Link XML 파싱 실패: {self.path.name}: {exc}") from exc
@@ -3567,6 +3578,7 @@ def scan_exact_folders(
     sk_only: bool = False,
     *,
     verify_physical: bool = True,
+    registry_only: bool = False,
     progress_callback=None,
 ) -> list[dict]:
     """Scan only the explicitly supplied production folders."""
@@ -3586,15 +3598,14 @@ def scan_exact_folders(
                 int(100 * (index - 1) / max(1, total_candidates)),
             )
         try:
-            files = [path.name for path in folder.iterdir() if path.is_file()]
+            files = list(folder.iterdir())
         except OSError:
             continue
         spms = sorted(
             [
-                folder / name
-                for name in files
-                if is_active_spm(folder / name)
-                and (not sk_only or name.lower().startswith("sk_"))
+                path for path in files
+                if (not sk_only or path.name.lower().startswith("sk_"))
+                and is_active_spm(path)
             ],
             key=lambda item: item.name.casefold(),
         )
@@ -3602,6 +3613,7 @@ def scan_exact_folders(
             discover_cluster_blend_relations(
                 folder,
                 verify_physical=verify_physical,
+                registry_only=registry_only,
             ),
             default=str,
         ))
@@ -3643,6 +3655,7 @@ def scan_tree_folders(
     sk_only: bool = False,
     *,
     verify_physical: bool = True,
+    registry_only: bool = False,
     progress_callback=None,
 ) -> list[dict]:
     root = Path(root)
@@ -3660,6 +3673,7 @@ def scan_tree_folders(
         sorted(candidates, key=lambda path: (path != root, path.name.casefold())),
         sk_only=sk_only,
         verify_physical=verify_physical,
+        registry_only=registry_only,
         progress_callback=progress_callback,
     )
 
