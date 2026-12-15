@@ -243,6 +243,7 @@ from artifact_content_key import (
 from artifact_retention import (
     estimate_output_reservation_bytes,
 )
+from unreal_engine_paths import project_file, resolve_editor_cmd
 
 from sk_common import (
     ADDON_ENTRY_DIR,
@@ -273,6 +274,7 @@ from sk_common import (
     send2ue_export_cache_root,
     push_source_snapshot,
     prepare_cluster_spm_pair_for_job,
+    require_send2ue_dependency,
     summarize_job_failure,
     speedtree_output_spm_for,
     terminate_process_tree,
@@ -16668,9 +16670,7 @@ class App:
         export_log_name = f"{spm.stem}_export_{batch_stamp}.log"
         checkpoint_path = LOG_DIR / f"{spm.stem}_rpc_checkpoint_{batch_stamp}.json"
         batch_report = LOG_DIR / f"{spm.stem}_rpc_batch_{batch_stamp}.json"
-        send2ue_unreal_py = (
-            Path(self.cfg["send2ue_dir"]) / "dependencies" / "unreal.py"
-        )
+        send2ue_unreal_py = require_send2ue_dependency(self.cfg["send2ue_dir"])
         material_contract = self._push_material_contract(spm)
         cmd = [
             self.cfg["blender_exe"],
@@ -17758,8 +17758,8 @@ class App:
         atomic_write_json(manifest_path, manifest)
         item_by_id = {str(item["queue_id"]): item for item in pending}
 
-        commandlet = self.cfg["unreal_editor_cmd"]
-        project = self.cfg["unreal_project"]
+        project = str(project_file(self.cfg["unreal_project"]))
+        commandlet = str(resolve_editor_cmd(project, self.cfg.get("unreal_editor_cmd")))
         runner = TOOL_DIR / "unreal_ingest.py"
         cmd = [
             commandlet,
@@ -18012,9 +18012,7 @@ class App:
             / stamp
             / spm.stem
         )
-        send2ue_unreal_py = (
-            Path(self.cfg["send2ue_dir"]) / "dependencies" / "unreal.py"
-        )
+        send2ue_unreal_py = require_send2ue_dependency(self.cfg["send2ue_dir"])
         material_contract = self._push_material_contract(spm)
         cmd = [
             self.cfg["blender_exe"], "--factory-startup", "-b", str(blend),

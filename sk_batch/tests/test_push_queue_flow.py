@@ -4632,7 +4632,7 @@ class PushQueueFlowTests(unittest.TestCase):
             side_effect=RuntimeError("continued to live verification")
         )
 
-        with self.assertRaisesRegex(
+        with mock.patch.object(gui, "require_send2ue_dependency"), self.assertRaisesRegex(
             RuntimeError, "continued to live verification"
         ):
             app._job_push(iid, spm)

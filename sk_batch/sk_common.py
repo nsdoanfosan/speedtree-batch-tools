@@ -43,7 +43,8 @@ from process_lifecycle import (
     owned_popen,
     terminate_owned_process,
 )
-from blender_addon_contract import discover_installed_addon_source
+from blender_addon_contract import BLENDER_RUNTIME_VERSION, discover_installed_addon_source
+from unreal_engine_paths import editor_override
 
 
 def _default_addon_dir():
@@ -121,20 +122,45 @@ STATE_RECOVERY_LOG_MAX_BYTES = 64 * 1024
 PUSH_MANIFEST_SCHEMA_VERSION = 1
 PUSH_SOURCE_FINGERPRINT_CACHE_VERSION = 1
 PUSH_SOURCE_FINGERPRINT_CONTRACT = "content_only_v2"
-LEGACY_SEND2UE_DIR = Path(
-    r"C:\Users\PARK\Documents\GitHub\BlenderTools\src\addons\send2ue"
-)
 
 
-def installed_send2ue_dir(version="5.2", scripts_root=None):
-    """Use the same installed add-on for native export and Unreal RPC import."""
-    root = Path(scripts_root) if scripts_root is not None else Path(
-        os.environ.get("APPDATA", str(Path.home() / "AppData/Roaming"))) / "Blender Foundation/Blender"
-    addon = root / version / "scripts/addons/send2ue"
-    return addon.resolve() if (addon / "dependencies/unreal.py").is_file() else LEGACY_SEND2UE_DIR
+def installed_send2ue_dir(version=BLENDER_RUNTIME_VERSION, scripts_root=None):
+    """Resolve the target Blender version's junction or installed package."""
+    if scripts_root is None:
+        appdata = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
+        root = appdata / "Blender Foundation/Blender"
+    else:
+        root = Path(scripts_root)
+    user_addon = root / version / "scripts/addons/send2ue"
+    candidates = [user_addon]
+    if scripts_root is None:
+        program_files = Path(os.environ.get("ProgramFiles", "C:/Program Files"))
+        bundled = program_files / "Blender Foundation" / f"Blender {version}" / version / "scripts"
+        candidates.extend((bundled / "addons/send2ue", bundled / "addons_core/send2ue"))
+    for addon in candidates:
+        if (addon / "dependencies/unreal.py").is_file():
+            return addon.resolve()
+    # Config inspection, unrelated jobs and --help work without Send to Unreal.
+    # Preserve the expected entry path for a useful error when Push needs it.
+    return user_addon
 
 
-DEFAULT_SEND2UE_DIR = installed_send2ue_dir()
+def _default_send2ue_dir():
+    override = os.environ.get("SPEEDTREE_SEND2UE_ADDON_DIR")
+    return Path(override).expanduser() if override else installed_send2ue_dir()
+
+
+def require_send2ue_dependency(addon_dir):
+    dependency = Path(addon_dir).expanduser() / "dependencies/unreal.py"
+    if not dependency.is_file():
+        raise FileNotFoundError(
+            f"Send to Unreal for Blender {BLENDER_RUNTIME_VERSION} is missing: {dependency}. "
+            "Install the add-on or set send2ue_dir / SPEEDTREE_SEND2UE_ADDON_DIR."
+        )
+    return dependency.resolve()
+
+
+DEFAULT_SEND2UE_DIR = _default_send2ue_dir()
 DEFAULT_SEND2UE_EXPORT_CACHE_ROOT = Path(
     r"D:\SpeedTreeBatchTools\send2ue_fbx"
 )
@@ -196,7 +222,7 @@ DEFAULT_CONFIG = {
     # ``unreal_wait`` can materialize exports for a later manual headless run.
     "push_transport": "headless",
     "night_headless": True,
-    "unreal_editor_cmd": r"C:\Program Files\Epic Games\UE_5.8\Engine\Binaries\Win64\UnrealEditor-Cmd.exe",
+    "unreal_editor_cmd": "",  # Resolve EngineAssociation when starting the job.
     "unreal_project": r"C:\UnrealProjects\MyProject2\MyProject2.uproject",
     "send2ue_dir": str(DEFAULT_SEND2UE_DIR),
     "headless_item_crash_retries": 2,
@@ -343,7 +369,10 @@ def load_config():
         except Exception:
             pass
     cfg["blender_exe"] = DEFAULT_CONFIG["blender_exe"]
-    if Path(cfg["send2ue_dir"]).resolve() == LEGACY_SEND2UE_DIR.resolve():
+    cfg["unreal_editor_cmd"] = editor_override(cfg["unreal_editor_cmd"])
+    # Older versions persisted this checkout as the automatic default.
+    old_default = Path.home() / "Documents/GitHub/BlenderTools/src/addons/send2ue"
+    if not cfg["send2ue_dir"] or Path(cfg["send2ue_dir"]) == old_default:
         cfg["send2ue_dir"] = str(DEFAULT_SEND2UE_DIR)
     return cfg
 

@@ -16,8 +16,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from pcg_texture_common import TARGETS_PATH, load_config
-
-ENGINE_PYTHON = r"C:\Program Files\Epic Games\UE_5.8\Engine\Plugins\Experimental\PythonScriptPlugin\Content\Python"
+from unreal_engine_paths import load_remote_execution
 
 
 def payload(output_path, graph_path, level_paths):
@@ -257,9 +256,9 @@ main()
             .replace("__LEVEL_PATHS__", repr([str(path) for path in level_paths])))
 
 
-def run_remote(script_path):
-    sys.path.insert(0, ENGINE_PYTHON)
-    import remote_execution
+def run_remote(script_path, cfg=None):
+    cfg = cfg or load_config()
+    remote_execution = load_remote_execution(cfg["unreal_project"], cfg.get("unreal_editor_cmd"))
 
     remote = remote_execution.RemoteExecution()
     remote.start()
@@ -299,7 +298,7 @@ def main():
         handle.write(payload(out_path, args.graph, level_paths))
         payload_path = Path(handle.name)
     try:
-        run_remote(payload_path)
+        run_remote(payload_path, cfg)
     finally:
         try:
             payload_path.unlink()
