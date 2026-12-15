@@ -190,9 +190,9 @@ class RemoteExecutionTimeoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "sync.py"
             script.write_text("print('sync')", encoding="utf-8")
-            with mock.patch.dict(
-                    sys.modules,
-                    {"remote_execution": _fake_remote_execution_module()}):
+            with mock.patch.object(
+                    unreal_texture_sync, "load_remote_execution",
+                    return_value=_fake_remote_execution_module()):
                 with self.assertRaisesRegex(
                         unreal_texture_sync.UnrealTextureSyncDeferred,
                         "12초 동안 응답하지 않았습니다"):
@@ -213,9 +213,9 @@ class RemoteExecutionTimeoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "sync.py"
             script.write_text("print('sync')", encoding="utf-8")
-            with mock.patch.dict(
-                    sys.modules,
-                    {"remote_execution": _fake_remote_execution_module()}):
+            with mock.patch.object(
+                    unreal_texture_sync, "load_remote_execution",
+                    return_value=_fake_remote_execution_module()):
                 with self.assertRaisesRegex(RuntimeError, "start failed"):
                     unreal_texture_sync._run_remote(
                         script,

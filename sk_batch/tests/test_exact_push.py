@@ -190,6 +190,13 @@ class ExactPushCommandTests(unittest.TestCase):
                 path.write_bytes(b"current")
             material = logs / "SK_tree_sample_01_push_material_contract_current.json"
             material.write_text("{}", encoding="utf-8")
+            addon = root / "custom" / "send2ue"
+            dependency = addon / "dependencies" / "unreal.py"
+            with self.assertRaisesRegex(ExactPushError, "Send to Unreal.*unreal.py"):
+                build_exact_push_command(
+                    spm, blender=blender, log_dir=logs,
+                    material_contract=material, send2ue_dir=addon, transport="rpc",
+                )
 
             d_export = root / "D_drive_send2ue_fbx"
             with mock.patch.object(
@@ -204,9 +211,12 @@ class ExactPushCommandTests(unittest.TestCase):
                     run_id="test",
                     material_contract=material,
                     unreal_project=project,
+                    send2ue_dir=addon,
                 )
 
             self.assertEqual(command[0], str(blender.resolve()))
+            self.assertFalse(dependency.exists())
+            self.assertNotIn("--send2ue-unreal-py", command)
             self.assertNotIn("--factory-startup", command)
             refresh = exact_push.build_assembly_refresh_command(
                 spm, blender=blender, material_contract=material,
@@ -256,6 +266,8 @@ class ExactPushCommandTests(unittest.TestCase):
             )
             handoff = logs / "shared_handoff.json"
             handoff.write_text("{}", encoding="utf-8")
+            dependency.parent.mkdir(parents=True)
+            dependency.touch()
             with mock.patch.object(
                 exact_push,
                 "send2ue_export_cache_root",
@@ -269,6 +281,7 @@ class ExactPushCommandTests(unittest.TestCase):
                     material_contract=material,
                     unreal_project=project,
                     transport="rpc",
+                    send2ue_dir=addon,
                     normalized_bend_changelist="2374",
                     workstation_phase_id="p_verified",
                     workstation_handoff_json=handoff,
@@ -296,7 +309,7 @@ class ExactPushCommandTests(unittest.TestCase):
                 rpc_command[rpc_command.index("--rpc-multicast-ttl") + 1],
                 "1",
             )
-            self.assertIn("--send2ue-unreal-py", rpc_command)
+            self.assertEqual(rpc_command[rpc_command.index("--send2ue-unreal-py") + 1], str(dependency.resolve()))
             self.assertEqual(rpc_command[rpc_command.index("--normalized-bend-changelist") + 1], "2374")
             self.assertEqual(rpc_command[rpc_command.index("--workstation-phase-id") + 1], "p_verified")
             self.assertEqual(rpc_command[rpc_command.index("--workstation-handoff-json") + 1], str(handoff.resolve()))

@@ -108,6 +108,7 @@ from migrate_current_sk_textures import (
     job_needs_source_repair,
     run_job as run_texture_job,
 )
+from unreal_engine_paths import resolve_editor_cmd
 from unreal_texture_sync import (
     UnrealTextureSyncDeferred,
     is_texture_synced,
@@ -2354,12 +2355,27 @@ def step2_target_payload(job):
     return {"version": 1, "targets": targets}
 
 
+def unreal_editor_tool_path(cfg):
+    """Include the selected binary in the same checks as a manual override."""
+    override = cfg.get("unreal_editor_cmd")
+    if override or not cfg.get("unreal_project"):
+        return override
+    try:
+        return str(resolve_editor_cmd(cfg["unreal_project"]))
+    except (OSError, ValueError):
+        # Texture-only jobs can run without a local Unreal install.
+        return override
+
+
 def mutation_config_projection(cfg, keys):
     """Return only config values that can alter one mutation action."""
-    return {
+    projection = {
         str(key): startup_json_safe((cfg or {}).get(key))
         for key in keys
     }
+    if "unreal_editor_cmd" in projection:
+        projection["unreal_editor_cmd"] = startup_json_safe(unreal_editor_tool_path(cfg or {}))
+    return projection
 
 
 def mutation_source_path(value):
@@ -7612,7 +7628,7 @@ class App:
                 Path(self.cfg.get("designer_dir") or "") / "sbsrender.exe",
                 Path(self.cfg.get("designer_dir") or "") / "sbscooker.exe",
                 self.cfg.get("cluster_sbsar"),
-                self.cfg.get("unreal_editor_cmd"),
+                unreal_editor_tool_path(self.cfg),
                 mutation_source_path(run_texture_job),
                 mutation_source_path(normalize_spms_transactionally),
                 mutation_source_path(sync_texture_files),
@@ -7777,7 +7793,7 @@ class App:
                 Path(self.cfg.get("designer_dir") or "") / "sbsrender.exe",
                 Path(self.cfg.get("designer_dir") or "") / "sbscooker.exe",
                 self.cfg.get("cluster_sbsar"),
-                self.cfg.get("unreal_editor_cmd"),
+                unreal_editor_tool_path(self.cfg),
                 mutation_source_path(run_texture_job),
                 mutation_source_path(normalize_spms_transactionally),
                 mutation_source_path(sync_texture_files),
@@ -8723,7 +8739,7 @@ class App:
                     paths=unique_candidates,
                     config_projection=sync_config,
                     tool_paths=[
-                        self.cfg.get("unreal_editor_cmd"),
+                        sync_config.get("unreal_editor_cmd"),
                         mutation_source_path(sync_texture_files),
                     ],
                 )

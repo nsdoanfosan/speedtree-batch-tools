@@ -25,6 +25,7 @@ if str(REPO_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_DIR))
 
 from process_lifecycle import owned_run
+from unreal_engine_paths import load_remote_execution, project_file, resolve_editor_cmd
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -699,15 +700,8 @@ def _node_for_project(nodes, project_path):
 
 
 def _run_remote(
-        script_path, project_path, discovery_timeout=10, command_timeout=1800):
-    engine_python = (
-        r"C:\Program Files\Epic Games\UE_5.8\Engine\Plugins\Experimental"
-        r"\PythonScriptPlugin\Content\Python"
-    )
-    if engine_python not in sys.path:
-        sys.path.insert(0, engine_python)
-    import remote_execution
-
+        script_path, project_path, discovery_timeout=10, command_timeout=1800,
+        *, unreal_editor_cmd=None):
     try:
         command_timeout = float(command_timeout)
     except (TypeError, ValueError) as exc:
@@ -715,6 +709,7 @@ def _run_remote(
     if command_timeout <= 0:
         raise ValueError("Unreal remote command timeout must be greater than zero")
 
+    remote_execution = load_remote_execution(project_path, unreal_editor_cmd)
     remote = remote_execution.RemoteExecution()
     run_error = None
     try:
@@ -766,11 +761,8 @@ def _run_remote(
 
 
 def _run_commandlet(script_path, cfg):
-    editor_cmd = cfg.get("unreal_editor_cmd") or (
-        r"C:\Program Files\Epic Games\UE_5.8\Engine\Binaries\Win64"
-        r"\UnrealEditor-Cmd.exe"
-    )
-    project = Path(cfg["unreal_project"]) / "MyProject2.uproject"
+    project = project_file(cfg["unreal_project"])
+    editor_cmd = resolve_editor_cmd(project, cfg.get("unreal_editor_cmd"))
     command = [
         str(editor_cmd), str(project),
         "-ExecutePythonScript={}".format(script_path),
@@ -827,6 +819,7 @@ def sync_texture_files(files, cfg=None, dry_run=False, progress=None):
             _run_remote(
                 script_path,
                 cfg["unreal_project"],
+                unreal_editor_cmd=cfg.get("unreal_editor_cmd"),
                 command_timeout=int(
                     cfg.get("unreal_texture_sync_timeout", 1800)),
             )

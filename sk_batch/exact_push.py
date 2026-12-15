@@ -25,10 +25,12 @@ if str(REPO_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_DIR))
 
 from process_lifecycle import owned_run  # noqa: E402
+from unreal_engine_paths import project_file, resolve_editor_cmd  # noqa: E402
 from artifact_retention import estimate_output_reservation_bytes  # noqa: E402
 from sk_common import (  # noqa: E402
     DEFAULT_SEND2UE_DIR,
     UNREAL_COMMANDLET_BASE_ARGS,
+    require_send2ue_dependency,
     send2ue_export_cache_root,
     unreal_remote_execution_settings,
     wind_preset_for_spm,
@@ -47,9 +49,8 @@ DEFAULT_BLENDER = Path(
 DEFAULT_UNREAL_PROJECT = Path(
     r"C:\UnrealProjects\MyProject2\MyProject2.uproject"
 )
-DEFAULT_UNREAL_EDITOR_CMD = Path(
-    r"C:\Program Files\Epic Games\UE_5.8\Engine\Binaries\Win64\UnrealEditor-Cmd.exe"
-)
+# Exact Push and Cluster Fleet resolve the selected project at ingest time.
+DEFAULT_UNREAL_EDITOR_CMD = None
 DEFAULT_MAX_PUSH_POLYGONS = 2_000_000
 DEFAULT_MAX_PUSH_BONES = 1_500
 DEFAULT_RPC_TIMEOUT_MIN = 180
@@ -228,6 +229,12 @@ def build_exact_push_command(
         raise ExactPushError(f"unsupported exact Push transport: {transport}")
     if rpc_export_only and (transport != "rpc" or not workstation_phase_id or not workstation_handoff_json):
         raise ExactPushError("RPC export-only requires RPC transport, an active phase and the existing shared handoff JSON")
+    # Headless export takes the dependency from Blender's actual loaded module.
+    if transport == "rpc":
+        try:
+            send2ue_unreal_py = require_send2ue_dependency(send2ue_dir)
+        except FileNotFoundError as exc:
+            raise ExactPushError(str(exc)) from exc
 
     stem = spm.stem
     if material_contract is None:
@@ -309,11 +316,6 @@ def build_exact_push_command(
     outputs["transport"] = transport
     outputs["rpc_export_only"] = bool(rpc_export_only)
     if transport == "rpc":
-        send2ue_unreal_py = (
-            Path(send2ue_dir).expanduser().resolve()
-            / "dependencies"
-            / "unreal.py"
-        )
         command.extend([
             "--send2ue-unreal-py",
             str(send2ue_unreal_py),
@@ -400,14 +402,17 @@ def run_headless_manifest(
     batch_report_path: Path,
     *,
     unreal_project: Path = DEFAULT_UNREAL_PROJECT,
-    unreal_editor_cmd: Path = DEFAULT_UNREAL_EDITOR_CMD,
+    unreal_editor_cmd: Path | None = DEFAULT_UNREAL_EDITOR_CMD,
     max_restarts: int = 10,
 ) -> dict:
     """Ingest one immutable manifest in UnrealEditor-Cmd, with crash resume."""
-    unreal_project = unreal_project.expanduser().resolve()
-    unreal_editor_cmd = unreal_editor_cmd.expanduser().resolve()
-    if not unreal_project.is_file():
-        raise ExactPushError(f"Unreal project is missing: {unreal_project}")
+    try:
+        unreal_project = project_file(unreal_project).resolve()
+        if not unreal_project.is_file():
+            raise ExactPushError(f"Unreal project is missing: {unreal_project}")
+        unreal_editor_cmd = resolve_editor_cmd(unreal_project, unreal_editor_cmd).resolve()
+    except (OSError, ValueError) as exc:
+        raise ExactPushError(str(exc)) from exc
     if not unreal_editor_cmd.is_file():
         raise ExactPushError(
             f"UnrealEditor-Cmd executable is missing: {unreal_editor_cmd}"

@@ -2,11 +2,16 @@
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
-from speedtree_pipeline_contract import is_live_spm
-
 TOOL_DIR = Path(__file__).resolve().parent
+if str(TOOL_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(TOOL_DIR.parent))
+
+from speedtree_pipeline_contract import is_live_spm
+from unreal_engine_paths import editor_override
+
 CONFIG_PATH = TOOL_DIR / "pcg_texture_config.json"
 STATE_PATH = TOOL_DIR / "pcg_texture_state.json"
 TARGETS_PATH = TOOL_DIR / "pcg_targets.json"
@@ -42,9 +47,7 @@ DEFAULT_CONFIG = {
     "tree_root": r"D:\OneDrive\Forestportfolio\02_nature\Tree",
     "atlas_root": r"D:\OneDrive\Forestportfolio\02_nature\Tree\atlas",
     "unreal_project": r"C:\UnrealProjects\MyProject2",
-    "unreal_editor_cmd": (
-        r"C:\Program Files\Epic Games\UE_5.8\Engine\Binaries\Win64"
-        r"\UnrealEditor-Cmd.exe"),
+    "unreal_editor_cmd": "",  # Resolve EngineAssociation when starting the job.
     "unreal_texture_sync_enabled": True,
     "unreal_texture_destination": "/Game/Textures",
     "unreal_texture_commandlet_fallback": True,
@@ -90,6 +93,7 @@ def load_config():
         except Exception:
             pass
     cfg["blender_exe"] = DEFAULT_CONFIG["blender_exe"]
+    cfg["unreal_editor_cmd"] = editor_override(cfg["unreal_editor_cmd"])
     return cfg
 
 
